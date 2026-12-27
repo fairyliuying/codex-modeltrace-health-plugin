@@ -18,10 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const RUNS_NAMESPACE: &str = "runs";
-pub(crate) const MAX_RUN_SLOTS: u8 = 16;
-pub(crate) const TARGET_VALID_ROUNDS: usize = 3;
-/// 3 轮目标 + 2 次重试预算（约 50%，最多 5 次尝试）。
-pub(crate) const DEFAULT_RETRY_BUDGET: usize = 2;
+pub(crate) const MAX_RUN_SLOTS: u8 = 128;
+pub(crate) const DEFAULT_ROUNDS: usize = 3;
+pub(crate) const MIN_ROUNDS: usize = 1;
+pub(crate) const MAX_ROUNDS: usize = 5;
 const MAX_STORED_NUMBERS: usize = 4096;
 const MAX_EXCERPT_BYTES: usize = 256;
 
@@ -147,6 +147,20 @@ pub(crate) enum ProbeResult {
     },
 }
 
+pub(crate) fn normalize_rounds(raw: Option<usize>) -> Result<usize, RunError> {
+    let rounds = raw.unwrap_or(DEFAULT_ROUNDS);
+    if (MIN_ROUNDS..=MAX_ROUNDS).contains(&rounds) {
+        Ok(rounds)
+    } else {
+        Err(RunError::Invalid("测试轮数须为 1–5".to_owned()))
+    }
+}
+
+/// 重试预算约为目标轮数的 50%（向上取整），至少 1 次。
+pub(crate) fn retry_budget_for(rounds: usize) -> usize {
+    rounds.div_ceil(2).max(1)
+}
+
 pub(crate) fn normalize_operating_point(raw: Option<&str>) -> &'static str {
     match raw {
         Some("relaxed") => "relaxed",
@@ -155,7 +169,7 @@ pub(crate) fn normalize_operating_point(raw: Option<&str>) -> &'static str {
     }
 }
 
-/// 生成 3 轮 ModelTrace 随机整数选择挑战（上游 generate_challenges 语义）。
+/// 生成 ModelTrace 随机整数选择挑战（上游 generate_challenges 语义）。
 pub(crate) fn generate_challenges(count: usize, seed: u64) -> Vec<Challenge> {
     let mut rng = SplitMix64::new(seed);
     let mut pool: Vec<usize> = (308..343).collect();
@@ -228,6 +242,7 @@ pub(crate) fn new_run_record(
     client_key_name: String,
     model_id: String,
     operating_point: &str,
+    rounds: usize,
     bank_info: &bank::BankInfo,
     now_ms: u64,
 ) -> RunRecord {
@@ -248,11 +263,11 @@ pub(crate) fn new_run_record(
         operating_point: operating_point.to_owned(),
         bank_commit: bank_info.source_commit.clone(),
         bank_source: bank_info.active_source.clone(),
-        target_valid: TARGET_VALID_ROUNDS,
-        retry_budget: DEFAULT_RETRY_BUDGET,
+        target_valid: rounds,
+        retry_budget: retry_budget_for(rounds),
         retries_used: 0,
         current_round: 0,
-        challenges: generate_challenges(TARGET_VALID_ROUNDS, seed),
+        challenges: generate_challenges(rounds, seed),
         attempts: Vec::new(),
         valid_sequences: Vec::new(),
         analysis: None,
@@ -461,15 +476,28 @@ pub(crate) async fn find_run_by_id(
     Ok(None)
 }
 
-/// 分配一个检测历史槽位：优先空槽位，满 16 槽位时仅替换最早的已结束记录，不覆盖未结束任务。
-pub(crate) async fn allocate_slot(host: &HostClient) -> Result<(u8, Option<u64>), RunError> {
+/// 分配检测槽位：同一账号优先复用自己的槽位，保留每个账号最近一次结果；
+/// 否则使用空槽位；128 个槽位都占用时，仅替换最早的已结束记录，不覆盖其他账号的未结束任务。
+pub(crate) async fn allocate_slot(
+    host: &HostClient,
+    account_id: &str,
+) -> Result<(u8, Option<u64>), RunError> {
+    let mut same_account: Option<(u8, u64)> = None;
     let mut oldest_finished: Option<(u8, u64, u64)> = None;
+    let mut empty: Option<u8> = None;
     for slot in 0..MAX_RUN_SLOTS {
         let result = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(slot)).await?;
         match result.record {
-            None => return Ok((slot, None)),
+            None => {
+                if empty.is_none() {
+                    empty = Some(slot);
+                }
+            }
             Some(record) => {
                 if let Ok(run) = serde_json::from_value::<RunRecord>(record.value) {
+                    if run.account_id == account_id && same_account.is_none() {
+                        same_account = Some((slot, record.version));
+                    }
                     if run.status.is_terminal() {
                         match oldest_finished {
                             None => oldest_finished = Some((slot, record.version, run.created_at_ms)),
@@ -479,18 +507,24 @@ pub(crate) async fn allocate_slot(host: &HostClient) -> Result<(u8, Option<u64>)
                             _ => {}
                         }
                     }
-                } else {
+                } else if empty.is_none() {
                     // 无法解析的损坏槽位可直接复用。
                     return Ok((slot, Some(record.version)));
                 }
             }
         }
     }
+    if let Some((slot, version)) = same_account {
+        return Ok((slot, Some(version)));
+    }
+    if let Some(slot) = empty {
+        return Ok((slot, None));
+    }
     if let Some((slot, version, _)) = oldest_finished {
         Ok((slot, Some(version)))
     } else {
         Err(RunError::Conflict(
-            "16 个历史槽位均被未结束任务占用，请先停止或删除旧任务".to_owned(),
+            "128 个结果槽位均被未结束任务占用，请先停止旧任务".to_owned(),
         ))
     }
 }
@@ -525,9 +559,10 @@ pub(crate) async fn start_run(
     client_key_name: String,
     model_id: String,
     operating_point: &str,
+    rounds: usize,
 ) -> Result<RunRecord, RunError> {
     let active_bank = bank::active_bank(host).await;
-    let (slot, expected_version) = allocate_slot(host).await?;
+    let (slot, expected_version) = allocate_slot(host, &account_id).await?;
     let run = new_run_record(
         slot,
         account_id,
@@ -536,6 +571,7 @@ pub(crate) async fn start_run(
         client_key_name,
         model_id,
         operating_point,
+        rounds,
         &active_bank.info,
         current_time_ms(),
     );
@@ -774,6 +810,20 @@ mod tests {
     }
 
     #[test]
+    fn rounds_and_retry_budget() {
+        assert_eq!(normalize_rounds(None).unwrap(), 3);
+        assert_eq!(normalize_rounds(Some(1)).unwrap(), 1);
+        assert_eq!(normalize_rounds(Some(5)).unwrap(), 5);
+        assert!(normalize_rounds(Some(0)).is_err());
+        assert!(normalize_rounds(Some(6)).is_err());
+        assert_eq!(retry_budget_for(1), 1);
+        assert_eq!(retry_budget_for(3), 2);
+        assert_eq!(retry_budget_for(5), 3);
+        let challenges = generate_challenges(5, 99);
+        assert_eq!(challenges.len(), 5);
+    }
+
+    #[test]
     fn generate_three_distinct_challenges() {
         let challenges = generate_challenges(3, 12345);
         assert_eq!(challenges.len(), 3);
@@ -797,6 +847,7 @@ mod tests {
             "Default Key".to_owned(),
             "gpt-5.4".to_owned(),
             "default",
+            3,
             &bank_info,
             1_000,
         );
@@ -839,6 +890,7 @@ mod tests {
             "Key".to_owned(),
             "gpt-5.4".to_owned(),
             "default",
+            3,
             &bank_info,
             1_000,
         );
@@ -897,6 +949,7 @@ mod tests {
             "Key".to_owned(),
             "gpt-5.4".to_owned(),
             "strict",
+            3,
             &bank_info,
             1_000,
         );

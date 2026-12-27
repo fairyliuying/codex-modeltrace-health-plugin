@@ -245,6 +245,7 @@ export function startRun(params: {
   clientKeyId: string
   modelId: string
   operatingPoint: OperatingPoint
+  rounds: number
 }): Promise<RunRecord> {
   return requestJson<RunRecord>('POST', 'api/runs/start', params)
 }

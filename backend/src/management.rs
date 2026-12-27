@@ -341,6 +341,7 @@ struct StartRunRequest {
     client_key_id: String,
     model_id: String,
     operating_point: Option<String>,
+    rounds: Option<usize>,
 }
 
 async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
@@ -381,6 +382,7 @@ async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
     }
 
     let operating_point = runner::normalize_operating_point(req.operating_point.as_deref());
+    let rounds = runner::normalize_rounds(req.rounds).map_err(ApiError::from)?;
     let run = runner::start_run(
         &call.host,
         req.account_id,
@@ -389,6 +391,7 @@ async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
         key.name,
         req.model_id,
         operating_point,
+        rounds,
     )
     .await
     .map_err(ApiError::from)?;

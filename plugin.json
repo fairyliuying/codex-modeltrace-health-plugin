@@ -29,8 +29,8 @@
     "runtime": "trustedProcess",
     "state": [
         {
-            "maximumBytes": 4194304,
-            "maximumRecords": 16,
+            "maximumBytes": 16777216,
+            "maximumRecords": 128,
             "maximumValueBytes": 262144,
             "migratesFrom": [],
             "namespace": "runs",
@@ -42,7 +42,7 @@
                         "type": "string"
                     },
                     "slot": {
-                        "maximum": 15,
+                        "maximum": 127,
                         "minimum": 0,
                         "type": "integer"
                     },
@@ -92,5 +92,5 @@
             "schemaVersion": 1
         }
     ],
-    "version": "0.1.1"
+    "version": "0.1.2"
 }
