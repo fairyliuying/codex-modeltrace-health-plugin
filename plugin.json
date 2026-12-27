@@ -1,0 +1,96 @@
+{
+    "author": "Fairy Studio",
+    "configurationSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+    },
+    "contributes": {
+        "command_line": {},
+        "management": {
+            "version": 2
+        }
+    },
+    "description": "\u9009\u62e9\u5df2\u6709\u8d26\u53f7\u4e0e Key\uff0c\u4f7f\u7528 ModelTrace \u884c\u4e3a\u6307\u7eb9\u68c0\u6d4b\u6a21\u578b\uff1b\u6307\u7eb9\u5e93\u5185\u7f6e\uff0c\u66f4\u65b0\u7531\u7528\u6237\u5728\u9875\u9762\u624b\u52a8\u89e6\u53d1",
+    "displayName": "\u8d26\u53f7\u6a21\u578b\u4f53\u68c0",
+    "engines": {
+        "codex-proxy-rs": ">=3.33.0, <4.0.0"
+    },
+    "license": "MIT",
+    "main": "bin/plugin",
+    "manifestVersion": 2,
+    "name": "modeltrace-health",
+    "publisher": "fairyliuying",
+    "resources": {
+        "web/app.css": "text/css",
+        "web/app.js": "text/javascript",
+        "web/index.html": "text/html"
+    },
+    "runtime": "trustedProcess",
+    "state": [
+        {
+            "maximumBytes": 4194304,
+            "maximumRecords": 16,
+            "maximumValueBytes": 262144,
+            "migratesFrom": [],
+            "namespace": "runs",
+            "schema": {
+                "additionalProperties": true,
+                "properties": {
+                    "id": {
+                        "maxLength": 100,
+                        "type": "string"
+                    },
+                    "slot": {
+                        "maximum": 15,
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "status": {
+                        "enum": [
+                            "ready",
+                            "running",
+                            "paused",
+                            "completed",
+                            "stopped"
+                        ]
+                    }
+                },
+                "required": [
+                    "id",
+                    "slot",
+                    "status"
+                ],
+                "type": "object"
+            },
+            "schemaVersion": 1
+        },
+        {
+            "maximumBytes": 65536,
+            "maximumRecords": 1,
+            "maximumValueBytes": 65536,
+            "migratesFrom": [],
+            "namespace": "bank",
+            "schema": {
+                "additionalProperties": true,
+                "properties": {
+                    "checkedAtMs": {
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "latestCommit": {
+                        "maxLength": 64,
+                        "type": "string"
+                    },
+                    "sourceCommit": {
+                        "maxLength": 64,
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "schemaVersion": 1
+        }
+    ],
+    "version": "0.1.0"
+}

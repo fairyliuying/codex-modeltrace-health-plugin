@@ -1,0 +1,11 @@
+@import '@codex-proxy/ui/tailwind.css';
+
+html,
+body,
+#app {
+  min-height: inherit;
+}
+
+body {
+  margin: 0;
+}

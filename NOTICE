@@ -1,0 +1,17 @@
+账号模型体检插件（fairyliuying.modeltrace-health）
+
+本插件为干净室重写：功能需求来自公开的使用说明，宿主集成按 Codex Proxy RS
+公开插件规范与 SDK 编写，未复制其他体检插件的源代码、页面或文案。
+
+第三方组件：
+
+- ModelTrace（xqy2006）— 行为指纹算法与统一指纹库，MIT 许可证。
+  指纹库快照位于 vendor/modeltrace/data/unified_bank.json，来源提交与文件
+  哈希见 vendor/modeltrace/SOURCE.json，许可证全文见
+  vendor/modeltrace/LICENSE。算法在 backend/src/fingerprint.rs 中以 Rust
+  移植实现，移植依据为上游公开源码（MIT）。
+  https://github.com/xqy2006/ModelTrace
+
+- Codex Proxy RS Gateway Plugin SDK（zyycn）— Apache-2.0 许可证，
+  以 git 依赖形式在构建时引入，不随本仓库分发源码。
+  https://github.com/zyycn/codex-proxy-rs
