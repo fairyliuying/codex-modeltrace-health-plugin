@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import type { BankUpdateCheck, OperatingPoint, RunRecord, RunStatus, Snapshot } from './api'
-import { ZAlert, ZButton, ZCard, ZConfigProvider, ZEmpty, ZSelect, ZTag } from '@codex-proxy/ui'
+import { ZButton, ZCard, ZConfigProvider, ZEmpty, ZIconButton, ZSegmented, ZSelect, ZTag } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
+import { ArrowRight, Check, Fingerprint, FlaskConical, Play, RefreshCw, Trash2 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import {
   checkBankUpdate,
   deleteRun,
   fetchModels,
+  fetchRuns,
   fetchSnapshot,
   pauseRun,
   resumeRun,
@@ -28,13 +30,15 @@ const modelId = shallowRef('')
 const operatingPoint = shallowRef<OperatingPoint>('default')
 const models = shallowRef<string[]>([])
 const modelsLoading = shallowRef(false)
+let modelSequence = 0
 
 // 检测执行与历史状态
 const runs = shallowRef<RunRecord[]>([])
 const selectedRunId = shallowRef<string | null>(null)
 const stepping = shallowRef(false)
+const starting = shallowRef(false)
 const controlBusy = shallowRef(false)
-let stopLoopRequested = false
+let keepRunning = false
 
 // 指纹库检查 / 热更新 / 回滚状态
 const checkingUpdate = shallowRef(false)
@@ -45,9 +49,9 @@ const bankNotice = shallowRef('')
 const updateError = shallowRef('')
 
 const operatingPointOptions = [
-  { label: '默认平衡档（推荐）', value: 'default', description: 'τ≥46% · 1.65×次选 · 1.40×未知' },
-  { label: '宽松档', value: 'relaxed', description: 'τ≥40% · 1.80×次选 · 1.20×未知' },
-  { label: '严格档', value: 'strict', description: 'τ≥60% · 3.50×次选 · 2.00×未知' },
+  { label: '默认平衡', value: 'default' },
+  { label: '宽松', value: 'relaxed' },
+  { label: '严格', value: 'strict' },
 ]
 
 const accountOptions = computed(() =>
@@ -68,15 +72,19 @@ const keyOptions = computed(() =>
 )
 const modelOptions = computed(() => models.value.map(model => ({ label: model, value: model })))
 const bank = computed(() => snapshot.value?.bank ?? null)
+const baselineOptions = computed(() => [
+  {
+    value: 'unified',
+    label: `统一候选库 · ${bank.value?.modelCount ?? 0} 个模型`,
+  },
+])
 
 const selectedRun = computed(() =>
   runs.value.find(r => r.id === selectedRunId.value) ?? null,
 )
-const activeRunningRun = computed(() =>
-  runs.value.find(r => r.status === 'running') ?? null,
-)
 const canStart = computed(() =>
   !loading.value
+  && !modelsLoading.value
   && !stepping.value
   && !controlBusy.value
   && Boolean(accountId.value && clientKeyId.value && modelId.value),
@@ -99,8 +107,12 @@ async function loadSnapshot() {
     if (!selectedRunId.value && runs.value.length > 0) {
       selectedRunId.value = runs.value[0].id
     }
-    accountId.value = data.accounts.find(account => account.enabled)?.accountId ?? ''
-    clientKeyId.value = data.keys.find(key => key.enabled)?.id ?? ''
+    if (!accountId.value || !data.accounts.some(a => a.accountId === accountId.value && a.enabled)) {
+      accountId.value = data.accounts.find(a => a.enabled)?.accountId ?? ''
+    }
+    if (!clientKeyId.value || !data.keys.some(k => k.id === clientKeyId.value && k.enabled)) {
+      clientKeyId.value = data.keys.find(k => k.enabled)?.id ?? ''
+    }
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : '读取插件数据失败'
@@ -110,39 +122,54 @@ async function loadSnapshot() {
   }
 }
 
+async function refreshRuns() {
+  try {
+    runs.value = await fetchRuns()
+  }
+  catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '刷新检测历史失败'
+  }
+}
+
 watch(clientKeyId, async (keyId) => {
+  const seq = ++modelSequence
   models.value = []
   modelId.value = ''
   if (!keyId)
     return
   modelsLoading.value = true
   try {
-    models.value = await fetchModels(keyId)
-    modelId.value = models.value[0] ?? ''
+    const list = await fetchModels(keyId)
+    if (seq === modelSequence) {
+      models.value = list
+      modelId.value = list[0] ?? ''
+    }
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '读取模型列表失败'
+    if (seq === modelSequence)
+      error.value = cause instanceof Error ? cause.message : '读取模型列表失败'
   }
   finally {
-    modelsLoading.value = false
+    if (seq === modelSequence)
+      modelsLoading.value = false
   }
 })
 
-async function runStepLoop(runId: string) {
+async function pumpRun(runId: string) {
   if (stepping.value)
     return
   stepping.value = true
-  stopLoopRequested = false
+  keepRunning = true
   error.value = ''
   try {
-    while (!stopLoopRequested) {
-      if (document.visibilityState === 'hidden') {
+    while (keepRunning) {
+      if (document.visibilityState !== 'visible') {
         try {
           const paused = await pauseRun(runId)
           upsertRun(paused)
         }
         catch {
-          // 忽略隐藏页暂停错误
+          // 页面不可见时静默停止
         }
         break
       }
@@ -153,16 +180,18 @@ async function runStepLoop(runId: string) {
     }
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '执行探测失败'
+    error.value = `${cause instanceof Error ? cause.message : '执行探测失败'}；请刷新任务状态后再续测，避免重复请求`
   }
   finally {
     stepping.value = false
+    keepRunning = false
   }
 }
 
 async function onStartRun() {
   if (!canStart.value)
     return
+  starting.value = true
   controlBusy.value = true
   error.value = ''
   try {
@@ -174,19 +203,21 @@ async function onStartRun() {
     })
     upsertRun(created)
     selectedRunId.value = created.id
+    starting.value = false
     controlBusy.value = false
-    await runStepLoop(created.id)
+    await pumpRun(created.id)
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : '启动检测失败'
   }
   finally {
+    starting.value = false
     controlBusy.value = false
   }
 }
 
 async function onPauseRun(runId: string) {
-  stopLoopRequested = true
+  keepRunning = false
   controlBusy.value = true
   error.value = ''
   try {
@@ -211,9 +242,8 @@ async function onResumeRun(runId: string) {
     upsertRun(updated)
     selectedRunId.value = updated.id
     controlBusy.value = false
-    if (updated.status === 'running') {
-      await runStepLoop(updated.id)
-    }
+    if (updated.status === 'running')
+      await pumpRun(updated.id)
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : '继续检测失败'
@@ -224,7 +254,7 @@ async function onResumeRun(runId: string) {
 }
 
 async function onStopRun(runId: string) {
-  stopLoopRequested = true
+  keepRunning = false
   controlBusy.value = true
   error.value = ''
   try {
@@ -232,7 +262,7 @@ async function onStopRun(runId: string) {
     upsertRun(updated)
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '停止检测失败'
+    error.value = cause instanceof Error ? cause.message : '结束检测失败'
   }
   finally {
     controlBusy.value = false
@@ -282,7 +312,7 @@ async function onUpdateBank() {
       snapshot.value = { ...snapshot.value, bank: updated }
     }
     updateCheck.value = null
-    bankNotice.value = `已通过 v6_portable 兼容门禁并切换到指纹库 ${shortCommit(updated.sourceCommit)}（${updated.modelCount} 个候选模型）。`
+    bankNotice.value = `已通过 v6_portable 兼容门禁并切换至 ${shortCommit(updated.sourceCommit)}（${updated.modelCount} 个模型）`
   }
   catch (cause) {
     updateError.value = cause instanceof Error ? cause.message : '下载替换指纹库失败'
@@ -302,7 +332,7 @@ async function onRollbackBank() {
       snapshot.value = { ...snapshot.value, bank: restored }
     }
     updateCheck.value = null
-    bankNotice.value = `已回滚到内置指纹库 ${shortCommit(restored.sourceCommit)}。`
+    bankNotice.value = `已回滚到内置指纹库 ${shortCommit(restored.sourceCommit)}`
   }
   catch (cause) {
     updateError.value = cause instanceof Error ? cause.message : '回滚内置指纹库失败'
@@ -313,9 +343,8 @@ async function onRollbackBank() {
 }
 
 function handleVisibilityChange() {
-  if (document.visibilityState === 'hidden' && stepping.value) {
-    stopLoopRequested = true
-  }
+  if (document.visibilityState !== 'visible')
+    keepRunning = false
 }
 
 function shortCommit(commit: string): string {
@@ -331,301 +360,358 @@ function statusLabel(status: RunStatus): string {
     case 'running': return '检测中'
     case 'paused': return '已暂停'
     case 'completed': return '已完成'
-    case 'stopped': return '已停止'
+    case 'stopped': return '已结束'
     default: return '就绪'
   }
 }
 
-function statusTagType(status: RunStatus): 'primary' | 'warning' | 'success' | 'info' | 'default' {
-  switch (status) {
-    case 'running': return 'primary'
-    case 'paused': return 'warning'
-    case 'completed': return 'success'
-    case 'stopped': return 'info'
-    default: return 'default'
-  }
-}
-
-function runVerdictSummary(run: RunRecord): string {
+function historyVerdict(run: RunRecord): string {
+  if (run.status !== 'completed' && run.status !== 'stopped')
+    return statusLabel(run.status)
   const a = run.analysis
   if (!a)
-    return run.lastError ? `失败：${run.lastError}` : '尚无有效样本'
+    return '证据不足'
   const pct = `${(a.probability * 100).toFixed(1)}%`
   return a.decision === 'accept'
-    ? `更接近 ${a.acceptedModelName}（${pct}）`
-    : `暂不归因 · 首选 ${a.predictionName}（${pct}）`
+    ? `更接近 ${a.acceptedModelName} (${pct})`
+    : `暂不归因 · ${a.predictionName}`
+}
+
+function historyTagType(run: RunRecord): 'primary' | 'warning' | 'success' | 'info' | 'default' {
+  if (run.status === 'running')
+    return 'primary'
+  if (run.status === 'paused')
+    return 'warning'
+  if (run.status === 'completed')
+    return run.analysis?.decision === 'accept' ? 'success' : 'warning'
+  return 'info'
 }
 
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  loadSnapshot()
+  void loadSnapshot()
 })
 
 onBeforeUnmount(() => {
-  stopLoopRequested = true
+  keepRunning = false
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
 
 <template>
   <ZConfigProvider :locale="zhHans">
-    <main
-      class="flex min-w-0 flex-col gap-4 font-sans text-z-text"
-      style="min-height: inherit"
-    >
-      <ZAlert
-        v-if="error"
-        type="error"
-        :title="error"
-        closable
-        show-icon
-        @close="error = ''"
-      />
+    <main class="flex min-w-0 flex-col gap-5 font-sans text-z-text">
+      <!-- 顶部摘要行与刷新按钮 -->
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <p class="m-0 text-z-sm text-z-text-secondary">
+          固定账号 · 原生代理链路 · ModelTrace 行为指纹
+        </p>
+        <ZIconButton
+          aria-label="刷新账号和历史"
+          :disabled="loading || stepping"
+          @click="loadSnapshot"
+        >
+          <RefreshCw class="size-4" />
+        </ZIconButton>
+      </div>
 
-      <!-- 检测设置与执行控制 -->
-      <ZCard header="检测设置">
-        <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
-          <label class="grid gap-1.5">
-            <span class="text-z-xs text-z-text-secondary">账号</span>
-            <ZSelect
-              v-model="accountId"
-              :options="accountOptions"
-              :disabled="loading || stepping || !accountOptions.length"
-              placeholder="暂无可用账号"
-              empty-text="暂无可用账号"
-              aria-label="账号"
-            />
-          </label>
-          <label class="grid gap-1.5">
-            <span class="text-z-xs text-z-text-secondary">Key</span>
-            <ZSelect
-              v-model="clientKeyId"
-              :options="keyOptions"
-              :disabled="loading || stepping || !keyOptions.length"
-              placeholder="暂无可用 Key"
-              empty-text="暂无可用 Key"
-              aria-label="Key"
-            />
-          </label>
-          <label class="grid gap-1.5">
-            <span class="text-z-xs text-z-text-secondary">请求模型</span>
-            <ZSelect
-              v-model="modelId"
-              :options="modelOptions"
-              :disabled="modelsLoading || stepping || !modelOptions.length"
-              :placeholder="modelsLoading ? '正在读取模型' : '暂无可用模型'"
-              empty-text="暂无可用模型"
-              aria-label="请求模型"
-            />
-          </label>
-          <label class="grid gap-1.5">
-            <span class="text-z-xs text-z-text-secondary">归因档位</span>
-            <ZSelect
-              v-model="operatingPoint"
-              :options="operatingPointOptions"
-              :disabled="stepping"
-              aria-label="归因档位"
-            />
-          </label>
-        </div>
-
-        <div class="mt-4 flex flex-wrap items-center gap-3">
-          <ZButton
-            type="primary"
-            :disabled="!canStart"
-            @click="onStartRun"
-          >
-            {{ stepping ? '检测进行中…' : '开始检测' }}
+      <!-- 错误面板 -->
+      <div v-if="error" class="error-panel" role="alert">
+        <strong>操作未完成</strong>
+        <p>{{ error }}</p>
+        <div>
+          <ZButton size="small" @click="error = ''; loadSnapshot()">
+            重新读取状态
           </ZButton>
-
-          <template v-if="activeRunningRun || (selectedRun && selectedRun.status === 'running')">
-            <ZButton
-              type="warning"
-              :disabled="controlBusy"
-              @click="onPauseRun((activeRunningRun ?? selectedRun)!.id)"
-            >
-              暂停
-            </ZButton>
-            <ZButton
-              type="danger"
-              plain
-              :disabled="controlBusy"
-              @click="onStopRun((activeRunningRun ?? selectedRun)!.id)"
-            >
-              停止
-            </ZButton>
-          </template>
-
-          <template v-else-if="selectedRun && selectedRun.status === 'paused'">
-            <ZButton
-              type="primary"
-              plain
-              :disabled="stepping || controlBusy"
-              @click="onResumeRun(selectedRun.id)"
-            >
-              继续检测
-            </ZButton>
-            <ZButton
-              type="danger"
-              plain
-              :disabled="controlBusy"
-              @click="onStopRun(selectedRun.id)"
-            >
-              停止
-            </ZButton>
-          </template>
-
-          <span class="text-z-xs text-z-text-tertiary">
-            固定 3 轮 ModelTrace 数字选择（附 2 次重试预算），每轮有效样本产生后实时更新归因，切离页面时自动暂停发题。
-          </span>
         </div>
-      </ZCard>
+      </div>
 
-      <!-- 实时归因 / 选中报告 -->
-      <RunReport
-        v-if="selectedRun"
-        :run="selectedRun"
-        :stepping="stepping && selectedRun.status === 'running'"
-      />
+      <!-- 双栏设置与说明区（对齐原插件布局） -->
+      <div class="setup-grid">
+        <ZCard>
+          <template #header>
+            <div class="flex items-center gap-3">
+              <span class="section-icon">
+                <FlaskConical class="size-5" />
+              </span>
+              <div>
+                <h2>新建检测</h2>
+                <p class="subtitle">使用已有账号，无需填写 API 地址或密钥</p>
+              </div>
+            </div>
+          </template>
 
-      <!-- 指纹库管理（热更新 + v6_portable 兼容门禁 + 回滚） -->
-      <ZCard header="指纹库">
-        <div v-if="bank" class="grid gap-3 text-z-sm">
-          <div class="flex flex-wrap items-center gap-2">
-            <ZTag :type="bank.activeSource === 'override' ? 'primary' : 'info'" size="small">
-              {{ bank.activeSource === 'override' ? '热更新指纹库' : '内置指纹库' }}
-            </ZTag>
-            <span>
-              {{ bank.methodName }} · {{ bank.modelCount }} 个候选模型 · 构建于 {{ bank.builtAt }}
-            </span>
-          </div>
-          <p class="m-0 text-z-xs text-z-text-secondary">
-            当前版本 {{ shortCommit(bank.sourceCommit) }}（{{ bank.schema }}），内置版本
-            {{ shortCommit(bank.embeddedCommit) }}，来源 ModelTrace。
-            更新与回滚均由用户手动触发，下载前强制执行 v6_portable 解码兼容门禁。
+          <p v-if="loading" role="status" class="muted mt-0 text-z-sm">
+            正在读取宿主账号与检测基线…
+          </p>
+          <p
+            v-else-if="snapshot && (!snapshot.accounts.length || !snapshot.keys.length)"
+            role="status"
+            class="muted mt-0 text-z-sm"
+          >
+            请先在主项目启用 OpenAI 账号和测试 Key，然后刷新。
           </p>
 
-          <ZAlert
-            v-if="bankNotice"
-            type="success"
-            :title="bankNotice"
-            closable
-            show-icon
-            @close="bankNotice = ''"
-          />
-          <ZAlert
-            v-if="updateError"
-            type="warning"
-            :title="updateError"
-            closable
-            show-icon
-            @close="updateError = ''"
-          />
+          <div class="form-grid">
+            <div class="field">
+              <label id="account-label">检测账号</label>
+              <ZSelect
+                v-model="accountId"
+                aria-labelledby="account-label"
+                :options="accountOptions"
+                :disabled="loading || stepping || !accountOptions.length"
+                placeholder="选择已有账号"
+                empty-text="暂无可用账号"
+              />
+            </div>
 
-          <div class="flex flex-wrap items-center gap-3">
-            <ZButton
-              :disabled="checkingUpdate || updatingBank || rollingBackBank"
-              @click="onCheckUpdate"
-            >
-              {{ checkingUpdate ? '正在检查…' : '检查更新' }}
-            </ZButton>
+            <div class="field">
+              <label id="key-label">计量 Key</label>
+              <ZSelect
+                v-model="clientKeyId"
+                aria-labelledby="key-label"
+                :options="keyOptions"
+                :disabled="loading || stepping || !keyOptions.length"
+                placeholder="选择用于计量的 Key"
+                empty-text="暂无可用 Key"
+              />
+            </div>
 
+            <div class="field">
+              <label id="model-label">请求模型</label>
+              <ZSelect
+                v-model="modelId"
+                aria-labelledby="model-label"
+                :options="modelOptions"
+                :disabled="!clientKeyId || modelsLoading || stepping || !modelOptions.length"
+                :placeholder="modelsLoading ? '正在读取模型…' : '先选择计量 Key'"
+                empty-text="暂无可用模型"
+              />
+            </div>
+
+            <div class="field">
+              <label id="claimed-label">对照基线</label>
+              <ZSelect
+                model-value="unified"
+                aria-labelledby="claimed-label"
+                :options="baselineOptions"
+                disabled
+              />
+            </div>
+
+            <div class="field col-span-full">
+              <label id="op-label">判定档位</label>
+              <ZSegmented
+                v-model="operatingPoint"
+                aria-label="判定档位"
+                :options="operatingPointOptions"
+                :disabled="stepping"
+              />
+            </div>
+
+            <p class="col-span-full muted m-0 text-z-sm">
+              三轮独立数字选择 · 同时比较 GPT / Claude 家族候选
+            </p>
+          </div>
+
+          <div class="start-row">
+            <p class="muted m-0 text-z-xs">
+              3 个样本 · 最多 5 次请求（含重试）<br>
+              真实调用会计入所选 Key 的用量；每次仅检测一个请求。
+            </p>
             <ZButton
-              v-if="updateCheck?.updateAvailable"
               type="primary"
-              :disabled="updatingBank || rollingBackBank || stepping"
-              @click="onUpdateBank"
+              :disabled="!canStart"
+              :loading="starting"
+              @click="onStartRun"
             >
-              {{ updatingBank ? '正在下载并校验…' : `下载并替换（${shortCommit(updateCheck.latestCommit)}）` }}
+              <Play class="mr-1 size-4" />开始检测
             </ZButton>
-
-            <ZButton
-              v-if="bank.activeSource === 'override'"
-              type="warning"
-              plain
-              :disabled="rollingBackBank || updatingBank || stepping"
-              @click="onRollbackBank"
-            >
-              {{ rollingBackBank ? '正在回滚…' : '回滚到内置指纹库' }}
-            </ZButton>
-
-            <span v-if="updateCheck && !updateCheck.updateAvailable" class="text-z-xs text-z-text-secondary">
-              已是上游最新指纹库（{{ shortCommit(updateCheck.latestCommit) }}）。
-            </span>
-            <span v-else-if="updateCheck" class="text-z-xs text-z-text-secondary">
-              上游新版本 {{ shortCommit(updateCheck.latestCommit) }}
-              <template v-if="updateCheck.latestMessage">
-                · {{ updateCheck.latestMessage }}
-              </template>
-            </span>
           </div>
-        </div>
-        <p v-else class="m-0 text-z-sm text-z-text-secondary">
-          {{ loading ? '正在读取指纹库信息…' : '指纹库信息不可用' }}
-        </p>
-      </ZCard>
+        </ZCard>
 
-      <!-- 检测历史（最多 16 槽位） -->
-      <ZCard>
-        <template #header>
-          <div class="flex items-center justify-between">
-            <span class="font-medium">检测历史（{{ runs.length }} / 16）</span>
+        <!-- 右侧说明与指纹库来源/热更新 -->
+        <ZCard>
+          <template #header>
+            <div class="flex items-center gap-2">
+              <Fingerprint class="size-5 text-z-text-secondary" />
+              <h2>如何理解结果</h2>
+            </div>
+          </template>
+
+          <div class="explanation">
+            <p>
+              这里比较的是<span class="font-semibold text-z-text">模型行为指纹</span>，不是智商分数，也不是模型身份认证
+            </p>
+            <ul>
+              <li>
+                <Check class="size-4" />
+                <span>锁定所选账号，由主服务使用其原有代理和凭据发送</span>
+              </li>
+              <li>
+                <Check class="size-4" />
+                <span>错误、拒答和截断不算模型答错，失败后自动暂停</span>
+              </li>
+              <li>
+                <Check class="size-4" />
+                <span>切走页面后不再发下一题，重新打开可手动续测</span>
+              </li>
+            </ul>
+
+            <div v-if="bank" class="baseline-meta">
+              <span>检测引擎</span>
+              <strong>ModelTrace v6（Rust）</strong>
+              <span>指纹库来源</span>
+              <strong>
+                {{ bank.activeSource === 'override' ? '热更新' : '内置' }} ·
+                {{ shortCommit(bank.sourceCommit) }}
+              </strong>
+              <span>候选模型</span>
+              <strong>{{ bank.modelCount }} 个 · {{ bank.builtAt }}</strong>
+            </div>
+
+            <p class="mb-0 text-z-xs">
+              概率在统一候选库内结合未知来源 U 竞争计算，未达显著优势阈值将自动拒判
+            </p>
           </div>
-        </template>
-        <div v-if="runs.length" class="grid gap-2">
-          <div
-            v-for="item in runs"
-            :key="item.id"
-            class="flex flex-wrap items-center justify-between gap-3 rounded-z border px-3 py-2.5 text-z-xs"
-            :class="item.id === selectedRunId ? 'border-z-primary' : 'border-z-border'"
-          >
-            <div class="grid gap-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <ZTag :type="statusTagType(item.status)" size="small">
-                  {{ statusLabel(item.status) }}
-                </ZTag>
-                <span class="font-medium">{{ item.accountLabel }}</span>
-                <span class="text-z-text-secondary">{{ item.modelId }}</span>
-                <span class="text-z-text-tertiary">
-                  有效 {{ item.validSequences.length }}/{{ item.targetValid }} ·
-                  {{ formatTime(item.createdAtMs) }}
-                </span>
-              </div>
-              <div class="text-z-text-secondary">
-                {{ runVerdictSummary(item) }}
-              </div>
+
+          <!-- 指纹库更新与回滚 -->
+          <div v-if="bank" class="source-box">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-z-text">指纹库更新</span>
+              <ZTag :type="bank.activeSource === 'override' ? 'primary' : 'info'" size="small">
+                {{ bank.activeSource === 'override' ? '已热更新' : '内置版本' }}
+              </ZTag>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <ZButton
                 size="small"
-                :type="item.id === selectedRunId ? 'primary' : 'default'"
-                plain
-                @click="selectedRunId = item.id"
+                :disabled="checkingUpdate || updatingBank || rollingBackBank"
+                @click="onCheckUpdate"
               >
-                {{ item.id === selectedRunId ? '当前查看' : '查看报告' }}
+                {{ checkingUpdate ? '检查中…' : '检查更新' }}
               </ZButton>
               <ZButton
-                v-if="item.status === 'paused'"
+                v-if="updateCheck?.updateAvailable"
                 size="small"
                 type="primary"
-                :disabled="stepping || controlBusy"
-                @click="onResumeRun(item.id)"
+                :disabled="updatingBank || rollingBackBank || stepping"
+                @click="onUpdateBank"
               >
-                继续
+                {{ updatingBank ? '下载校验中…' : `下载替换 (${shortCommit(updateCheck.latestCommit)})` }}
               </ZButton>
               <ZButton
+                v-if="bank.activeSource === 'override'"
                 size="small"
-                type="danger"
-                text
-                :disabled="(stepping && item.status === 'running') || controlBusy"
-                @click="onDeleteRun(item.id)"
+                type="warning"
+                plain
+                :disabled="rollingBackBank || updatingBank || stepping"
+                @click="onRollbackBank"
               >
-                删除
+                {{ rollingBackBank ? '回滚中…' : '回滚内置' }}
               </ZButton>
             </div>
+            <p v-if="bankNotice" class="m-0 text-z-xs text-z-success-text">
+              {{ bankNotice }}
+            </p>
+            <p v-else-if="updateError" class="m-0 text-z-xs text-z-warning-on-container">
+              {{ updateError }}
+            </p>
+            <p v-else-if="updateCheck && !updateCheck.updateAvailable" class="muted m-0 text-z-xs">
+              已是上游最新（{{ shortCommit(updateCheck.latestCommit) }}）。
+            </p>
+            <p v-else-if="updateCheck" class="muted m-0 text-z-xs">
+              发现上游提交 {{ shortCommit(updateCheck.latestCommit) }}
+              <template v-if="updateCheck.latestMessage"> · {{ updateCheck.latestMessage }}</template>
+            </p>
           </div>
+        </ZCard>
+      </div>
+
+      <!-- 当前检测 / 报告卡片 -->
+      <RunReport
+        v-if="selectedRun"
+        :run="selectedRun"
+        :stepping="stepping && selectedRun.status === 'running'"
+        :control-busy="controlBusy"
+        @refresh="refreshRuns"
+        @pause="onPauseRun"
+        @resume="onResumeRun"
+        @stop="onStopRun"
+      />
+
+      <!-- 检测历史卡片 -->
+      <ZCard>
+        <template #header>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2>检测历史</h2>
+              <p class="subtitle">保留最近 16 条记录 · 报告沿用检测时的基线，不重新评分</p>
+            </div>
+            <ZTag size="small">{{ runs.length }} 条</ZTag>
+          </div>
+        </template>
+
+        <div v-if="runs.length" class="overflow-x-auto">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>检测时间</th>
+                <th>账号</th>
+                <th>请求模型</th>
+                <th>有效样本</th>
+                <th>检测结果</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in runs" :key="row.id">
+                <td class="whitespace-nowrap text-z-xs">{{ formatTime(row.createdAtMs) }}</td>
+                <td class="font-medium">{{ row.accountLabel }}</td>
+                <td class="font-mono text-z-xs">{{ row.modelId }}</td>
+                <td class="font-mono text-z-xs">{{ row.validSequences.length }} / {{ row.targetValid }}</td>
+                <td>
+                  <ZTag :type="historyTagType(row)" size="small">
+                    {{ historyVerdict(row) }}
+                  </ZTag>
+                </td>
+                <td>
+                  <div class="flex items-center gap-1">
+                    <ZIconButton
+                      size="small"
+                      :aria-label="`查看 ${row.accountLabel} 的检测报告`"
+                      :type="row.id === selectedRunId ? 'primary' : 'default'"
+                      :disabled="stepping || controlBusy"
+                      @click="selectedRunId = row.id"
+                    >
+                      <ArrowRight class="size-4" />
+                    </ZIconButton>
+                    <ZIconButton
+                      v-if="row.status === 'paused'"
+                      size="small"
+                      type="primary"
+                      aria-label="继续检测"
+                      :disabled="stepping || controlBusy"
+                      @click="onResumeRun(row.id)"
+                    >
+                      <Play class="size-3.5" />
+                    </ZIconButton>
+                    <ZIconButton
+                      size="small"
+                      type="danger"
+                      aria-label="删除历史记录"
+                      :disabled="(stepping && row.status === 'running') || controlBusy"
+                      @click="onDeleteRun(row.id)"
+                    >
+                      <Trash2 class="size-3.5" />
+                    </ZIconButton>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <ZEmpty v-else description="暂无检测记录" />
+        <ZEmpty v-else description="还没有检测记录。选择账号，开始第一次检测。" />
       </ZCard>
     </main>
   </ZConfigProvider>

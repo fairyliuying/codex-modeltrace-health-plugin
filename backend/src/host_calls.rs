@@ -1,16 +1,21 @@
 //! 宿主回调的薄封装：账号、Key、模型执行流、状态与受管 HTTP。
 //!
 //! 插件不读取原始凭据；发题时只传账号 ID 与 Key ID，由宿主执行。
+//!
+//! 协议约定：
+//! - `host.auth.list` / `host.auth.get_runtime` 走二进制 JSON 载荷（`params = {}`）。
+//! - `host.keys.list` 通过 SDK `HostClient::list_keys` 调用。
+//! - `host.models.list` / `host.state.*` 走控制参数 `params`（`payload = []`）。
 
 use gateway_plugin_sdk::{
     call::{
         host::{
-            AuthListRequest, AuthListResult, HttpRequest, KeyListRequest, KeyListResult,
-            ModelEventBatch, ModelExecuteRequest, ModelListRequest, ModelListResult,
-            ModelStreamCloseRequest, ModelStreamReadRequest, ModelStreamReadResult,
-            ModelStreamResult, StateDeleteRequest, StateDeleteResult, StateGetRequest,
-            StateGetResult, StatePutRequest, StatePutResult, MODEL_EXECUTE_STREAM,
-            MODEL_STREAM_CLOSE, MODEL_STREAM_READ,
+            AuthListRequest, AuthListResult, AuthRuntimeAccount, ClientKey, HttpRequest,
+            KeyListRequest, ModelEventBatch, ModelExecuteRequest, ModelListRequest,
+            ModelListResult, ModelStreamCloseRequest, ModelStreamReadRequest,
+            ModelStreamReadResult, ModelStreamResult, StateDeleteRequest, StateDeleteResult,
+            StateGetRequest, StateGetResult, StatePutRequest, StatePutResult, AUTH_LIST,
+            MODEL_EXECUTE_STREAM, MODEL_STREAM_CLOSE, MODEL_STREAM_READ,
         },
         model::{CanonicalEvent, WirePayload, MAX_EXECUTION_PAYLOAD_BYTES},
     },
@@ -18,34 +23,71 @@ use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
 };
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
 
 const MAXIMUM_JSON_HTTP_BYTES: usize = 256 * 1024;
 const INITIAL_STREAM_READ_BYTES: u32 = 256 * 1024;
 const MAX_HTTP_REDIRECTS: usize = 3;
+const MAX_LIST_PAGES: usize = 100;
+const CLIENT_VERSION: &str = concat!("modeltrace-health/", env!("CARGO_PKG_VERSION"));
 
-pub(crate) async fn list_accounts(host: &HostClient) -> Result<AuthListResult, PluginFault> {
-    metadata(
-        host,
-        "host.auth.list",
-        &AuthListRequest {
-            provider_id: Some("openai".to_owned()),
-            cursor: None,
-            limit: 100,
-        },
-    )
-    .await
+/// 分页读取宿主 OpenAI 账号（走二进制 JSON 载荷协议）。
+pub(crate) async fn list_accounts(host: &HostClient) -> Result<Vec<AuthRuntimeAccount>, PluginFault> {
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut accounts = Vec::new();
+    loop {
+        let page: AuthListResult = payload_call(
+            host,
+            AUTH_LIST,
+            &AuthListRequest {
+                provider_id: Some("openai".to_owned()),
+                cursor,
+                limit: 100,
+            },
+        )
+        .await?;
+        accounts.extend(
+            page.accounts
+                .into_iter()
+                .filter(|a| a.provider_id == "openai"),
+        );
+        cursor = page.next_cursor;
+        let Some(next) = &cursor else {
+            return Ok(accounts);
+        };
+        if !seen.insert(next.clone()) || seen.len() > MAX_LIST_PAGES {
+            return Err(PluginFault::new(
+                ErrorCode::Fault,
+                "host.auth.list 分页游标重复或超过上限",
+            ));
+        }
+    }
 }
 
-pub(crate) async fn list_keys(host: &HostClient) -> Result<KeyListResult, PluginFault> {
-    metadata(
-        host,
-        "host.keys.list",
-        &KeyListRequest {
-            cursor: None,
-            limit: 100,
-        },
-    )
-    .await
+/// 分页读取宿主 Key 列表（使用 SDK 内置 `HostClient::list_keys`）。
+pub(crate) async fn list_keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut keys = Vec::new();
+    loop {
+        let page = host
+            .list_keys(KeyListRequest { cursor, limit: 100 })
+            .await
+            .map_err(|err| wrap_fault("host.keys.list", err))?;
+        keys.extend(page.keys);
+        cursor = page.next_cursor;
+        let Some(next) = &cursor else {
+            return Ok(keys);
+        };
+        if !seen.insert(next.clone()) || seen.len() > MAX_LIST_PAGES {
+            return Err(PluginFault::new(
+                ErrorCode::Fault,
+                "host.keys.list 分页游标重复或超过上限",
+            ));
+        }
+    }
 }
 
 pub(crate) async fn list_models(
@@ -58,7 +100,7 @@ pub(crate) async fn list_models(
         &ModelListRequest {
             client_key_id,
             protocol: "openai".to_owned(),
-            client_version: "modeltrace-health/0.1.0".to_owned(),
+            client_version: CLIENT_VERSION.to_owned(),
         },
     )
     .await
@@ -110,12 +152,13 @@ pub(crate) async fn http_get_bytes(
                     url: current_url.clone(),
                     headers: vec![
                         ("accept".to_owned(), accept.as_bytes().to_vec()),
-                        ("user-agent".to_owned(), b"modeltrace-health/0.1.0".to_vec()),
+                        ("user-agent".to_owned(), CLIENT_VERSION.as_bytes().to_vec()),
                     ],
                 },
                 Vec::new(),
             )
-            .await?;
+            .await
+            .map_err(|err| wrap_fault("host.http", err))?;
         let status = response.status;
         if matches!(status, 301 | 302 | 307 | 308) {
             let location = response
@@ -133,7 +176,11 @@ pub(crate) async fn http_get_bytes(
         }
         let mut stream = response.body;
         let mut body = Vec::new();
-        while let Some(chunk) = stream.read().await? {
+        while let Some(chunk) = stream
+            .read()
+            .await
+            .map_err(|err| wrap_fault("host.http.stream_read", err))?
+        {
             if body.len().saturating_add(chunk.len()) > max_bytes {
                 let _ = stream.close().await;
                 return Err(PluginFault::new(
@@ -178,13 +225,13 @@ pub(crate) async fn execute_model_stream(
     request: &ModelExecuteRequest,
     body: Vec<u8>,
 ) -> Result<ModelStreamOutput, PluginFault> {
-    let params = serde_json::to_value(request).map_err(|_| invalid_callback())?;
+    let params = serde_json::to_value(request).map_err(|_| invalid_callback(MODEL_EXECUTE_STREAM))?;
     let started_reply = host
         .call(MODEL_EXECUTE_STREAM, params, body)
         .await
-        .map_err(SessionError::into_plugin_fault)?;
-    let started: ModelStreamResult =
-        serde_json::from_value(started_reply.result).map_err(|_| invalid_callback())?;
+        .map_err(|err| wrap_fault(MODEL_EXECUTE_STREAM, err.into_plugin_fault()))?;
+    let started: ModelStreamResult = serde_json::from_value(started_reply.result)
+        .map_err(|_| invalid_callback(MODEL_EXECUTE_STREAM))?;
 
     let mut canonical_text = String::new();
     let mut wire_text = String::new();
@@ -196,12 +243,12 @@ pub(crate) async fn execute_model_stream(
             stream: started.stream.clone(),
             maximum_bytes: read_budget,
         })
-        .map_err(|_| invalid_callback())?;
+        .map_err(|_| invalid_callback(MODEL_STREAM_READ))?;
 
         let reply = match host
             .call(MODEL_STREAM_READ, read_params, Vec::new())
             .await
-            .map_err(SessionError::into_plugin_fault)
+            .map_err(|err| wrap_fault(MODEL_STREAM_READ, err.into_plugin_fault()))
         {
             Ok(reply) => reply,
             Err(err)
@@ -224,7 +271,7 @@ pub(crate) async fn execute_model_stream(
             Ok(meta) => meta,
             Err(_) => {
                 let _ = close_model_stream(host, &started.stream).await;
-                return Err(invalid_callback());
+                return Err(invalid_callback(MODEL_STREAM_READ));
             }
         };
 
@@ -280,7 +327,7 @@ async fn close_model_stream(host: &HostClient, stream_id: &str) -> Result<(), Pl
     let params = serde_json::to_value(&ModelStreamCloseRequest {
         stream: stream_id.to_owned(),
     })
-    .map_err(|_| invalid_callback())?;
+    .map_err(|_| invalid_callback(MODEL_STREAM_CLOSE))?;
     let _ = host
         .call(MODEL_STREAM_CLOSE, params, Vec::new())
         .await
@@ -324,6 +371,7 @@ fn extract_wire_text(
     }
 }
 
+/// 控制参数型宿主回调：请求在 `params`，响应在 `reply.result`。
 async fn metadata<I, O>(host: &HostClient, method: &str, input: &I) -> Result<O, PluginFault>
 where
     I: Serialize,
@@ -332,14 +380,41 @@ where
     let reply = host
         .call(
             method,
-            serde_json::to_value(input).map_err(|_| invalid_callback())?,
+            serde_json::to_value(input).map_err(|_| invalid_callback(method))?,
             Vec::new(),
         )
         .await
-        .map_err(SessionError::into_plugin_fault)?;
-    serde_json::from_value(reply.result).map_err(|_| invalid_callback())
+        .map_err(|err| wrap_fault(method, err.into_plugin_fault()))?;
+    serde_json::from_value(reply.result).map_err(|_| invalid_callback(method))
 }
 
-fn invalid_callback() -> PluginFault {
-    PluginFault::new(ErrorCode::Fault, "宿主返回了意外的回调结果")
+/// 二进制载荷型宿主回调（如 `host.auth.list`）：`params` 必须为 `{}`，请求与响应均在 `payload`。
+async fn payload_call<I, O>(host: &HostClient, method: &str, input: &I) -> Result<O, PluginFault>
+where
+    I: Serialize,
+    O: DeserializeOwned,
+{
+    let body = serde_json::to_vec(input).map_err(|_| invalid_callback(method))?;
+    let reply = host
+        .call(method, json!({}), body)
+        .await
+        .map_err(|err| wrap_fault(method, err.into_plugin_fault()))?;
+    serde_json::from_slice(&reply.payload).map_err(|_| invalid_callback(method))
+}
+
+fn wrap_fault(method: &str, err: PluginFault) -> PluginFault {
+    if err.message.contains(method) {
+        err
+    } else if err.message.is_empty() {
+        PluginFault::new(err.code, format!("{method} 失败（{:?}）", err.code))
+    } else {
+        PluginFault::new(err.code, format!("{method} 失败（{:?}）：{}", err.code, err.message))
+    }
+}
+
+fn invalid_callback(method: &str) -> PluginFault {
+    PluginFault::new(
+        ErrorCode::Fault,
+        format!("{method} 返回了无法解析的回调结果"),
+    )
 }

@@ -136,7 +136,6 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
     let runs = runner::list_runs(&call.host).await?;
     json_reply(&SnapshotResponse {
         accounts: accounts
-            .accounts
             .into_iter()
             .map(|account| AccountSummary {
                 account_id: account.account_id,
@@ -147,7 +146,6 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
             })
             .collect(),
         keys: keys
-            .keys
             .into_iter()
             .map(|key| KeySummary {
                 id: key.id,
@@ -359,7 +357,6 @@ async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
 
     let accounts = host_calls::list_accounts(&call.host).await?;
     let account = accounts
-        .accounts
         .into_iter()
         .find(|a| a.account_id == req.account_id)
         .ok_or_else(|| ApiError::invalid("所选账号不存在"))?;
@@ -376,7 +373,6 @@ async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
 
     let keys = host_calls::list_keys(&call.host).await?;
     let key = keys
-        .keys
         .into_iter()
         .find(|k| k.id == req.client_key_id)
         .ok_or_else(|| ApiError::invalid("所选 Key 不存在"))?;
@@ -525,7 +521,12 @@ impl From<PluginFault> for ApiError {
         if error.code == ErrorCode::Conflict {
             Self::new(409, "conflict", "记录已更新，请重新加载后再试")
         } else {
-            Self::new(502, "host_callback", "宿主操作未完成")
+            let detail = if error.message.is_empty() {
+                format!("宿主操作未完成（{:?}）", error.code)
+            } else {
+                format!("宿主操作未完成：{}", error.message)
+            };
+            Self::new(502, "host_callback", detail)
         }
     }
 }
