@@ -342,6 +342,7 @@ struct StartRunRequest {
     model_id: String,
     operating_point: Option<String>,
     rounds: Option<usize>,
+    reasoning_effort: Option<String>,
 }
 
 async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
@@ -383,6 +384,8 @@ async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
 
     let operating_point = runner::normalize_operating_point(req.operating_point.as_deref());
     let rounds = runner::normalize_rounds(req.rounds).map_err(ApiError::from)?;
+    let reasoning_effort = runner::normalize_reasoning_effort(req.reasoning_effort.as_deref())
+        .map_err(ApiError::from)?;
     let run = runner::start_run(
         &call.host,
         req.account_id,
@@ -391,6 +394,7 @@ async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
         key.name,
         req.model_id,
         operating_point,
+        reasoning_effort,
         rounds,
     )
     .await

@@ -160,6 +160,7 @@ export interface RunRecord {
   clientKeyName: string
   modelId: string
   operatingPoint: OperatingPoint | string
+  reasoningEffort?: string
   bankCommit: string
   bankSource: string
   targetValid: number
@@ -246,6 +247,7 @@ export function startRun(params: {
   modelId: string
   operatingPoint: OperatingPoint
   rounds: number
+  reasoningEffort: string
 }): Promise<RunRecord> {
   return requestJson<RunRecord>('POST', 'api/runs/start', params)
 }

@@ -95,6 +95,8 @@ pub(crate) struct RunRecord {
     pub client_key_name: String,
     pub model_id: String,
     pub operating_point: String,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
     pub bank_commit: String,
     pub bank_source: String,
     pub target_valid: usize,
@@ -159,6 +161,36 @@ pub(crate) fn normalize_rounds(raw: Option<usize>) -> Result<usize, RunError> {
 /// 重试预算约为目标轮数的 50%（向上取整），至少 1 次。
 pub(crate) fn retry_budget_for(rounds: usize) -> usize {
     rounds.div_ceil(2).max(1)
+}
+
+pub(crate) const DEFAULT_REASONING_EFFORT: &str = "low";
+pub(crate) const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
+fn default_reasoning_effort() -> String {
+    DEFAULT_REASONING_EFFORT.to_owned()
+}
+
+/// 思考档位：省略、空值或 `default` 使用 `low`。
+pub(crate) fn normalize_reasoning_effort(raw: Option<&str>) -> Result<&'static str, RunError> {
+    let value = raw.map(str::trim).filter(|value| !value.is_empty()).unwrap_or(DEFAULT_REASONING_EFFORT);
+    if value == "default" {
+        return Ok(DEFAULT_REASONING_EFFORT);
+    }
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .find(|effort| *effort == value)
+        .ok_or_else(|| RunError::Invalid("思考档位须为 none、minimal、low、medium、high 或 xhigh".to_owned()))
+}
+
+/// OpenAI Responses 正文。`protocol = openai` 时宿主按 Responses 解释，思考档位写入 `reasoning.effort`。
+pub(crate) fn build_probe_body(model: &str, prompt: &str, reasoning_effort: &str) -> serde_json::Value {
+    json!({
+        "model": model,
+        "input": prompt,
+        "stream": true,
+        "reasoning": { "effort": reasoning_effort },
+    })
 }
 
 pub(crate) fn normalize_operating_point(raw: Option<&str>) -> &'static str {
@@ -242,6 +274,7 @@ pub(crate) fn new_run_record(
     client_key_name: String,
     model_id: String,
     operating_point: &str,
+    reasoning_effort: &str,
     rounds: usize,
     bank_info: &bank::BankInfo,
     now_ms: u64,
@@ -261,6 +294,7 @@ pub(crate) fn new_run_record(
         client_key_name,
         model_id,
         operating_point: operating_point.to_owned(),
+        reasoning_effort: reasoning_effort.to_owned(),
         bank_commit: bank_info.source_commit.clone(),
         bank_source: bank_info.active_source.clone(),
         target_valid: rounds,
@@ -559,6 +593,7 @@ pub(crate) async fn start_run(
     client_key_name: String,
     model_id: String,
     operating_point: &str,
+    reasoning_effort: &str,
     rounds: usize,
 ) -> Result<RunRecord, RunError> {
     let active_bank = bank::active_bank(host).await;
@@ -571,6 +606,7 @@ pub(crate) async fn start_run(
         client_key_name,
         model_id,
         operating_point,
+        reasoning_effort,
         rounds,
         &active_bank.info,
         current_time_ms(),
@@ -606,11 +642,11 @@ pub(crate) async fn step_run(host: &HostClient, run_id: &str) -> Result<RunRecor
         .ok_or_else(|| RunError::Invalid("检测挑战列表缺失".to_owned()))?
         .clone();
 
-    let body = serde_json::to_vec(&json!({
-        "model": run.model_id,
-        "input": challenge.prompt,
-        "stream": true,
-    }))
+    let body = serde_json::to_vec(&build_probe_body(
+        &run.model_id,
+        &challenge.prompt,
+        &run.reasoning_effort,
+    ))
     .map_err(|_| PluginFault::new(ErrorCode::Fault, "模型请求体编码失败"))?;
 
     let request = ModelExecuteRequest {
@@ -810,6 +846,22 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_validation_and_payload() {
+        assert_eq!(normalize_reasoning_effort(None).unwrap(), "low");
+        assert_eq!(normalize_reasoning_effort(Some("")).unwrap(), "low");
+        assert_eq!(normalize_reasoning_effort(Some("default")).unwrap(), "low");
+        for effort in REASONING_EFFORTS {
+            assert_eq!(normalize_reasoning_effort(Some(effort)).unwrap(), *effort);
+        }
+        assert!(normalize_reasoning_effort(Some("ultra")).is_err());
+        let body = build_probe_body("gpt-test", "synthetic prompt", "medium");
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["model"], "gpt-test");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
     fn rounds_and_retry_budget() {
         assert_eq!(normalize_rounds(None).unwrap(), 3);
         assert_eq!(normalize_rounds(Some(1)).unwrap(), 1);
@@ -847,6 +899,7 @@ mod tests {
             "Default Key".to_owned(),
             "gpt-5.4".to_owned(),
             "default",
+            "low",
             3,
             &bank_info,
             1_000,
@@ -890,6 +943,7 @@ mod tests {
             "Key".to_owned(),
             "gpt-5.4".to_owned(),
             "default",
+            "low",
             3,
             &bank_info,
             1_000,
@@ -949,6 +1003,7 @@ mod tests {
             "Key".to_owned(),
             "gpt-5.4".to_owned(),
             "strict",
+            "low",
             3,
             &bank_info,
             1_000,

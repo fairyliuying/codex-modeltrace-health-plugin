@@ -35,6 +35,7 @@ const modelId = shallowRef('')
 const rounds = shallowRef(3)
 const concurrency = shallowRef(3)
 const operatingPoint = shallowRef<OperatingPoint>('default')
+const reasoningEffort = shallowRef('low')
 const models = shallowRef<string[]>([])
 const modelsLoading = shallowRef(false)
 let modelSequence = 0
@@ -56,6 +57,14 @@ const bankOpen = shallowRef(false)
 
 const roundOptions = [1, 2, 3, 4, 5].map(value => ({ label: String(value), value }))
 const concurrencyOptions = Array.from({ length: 10 }, (_, i) => ({ label: String(i + 1), value: i + 1 }))
+const reasoningEffortOptions = [
+  { label: '无', value: 'none' },
+  { label: '最低', value: 'minimal' },
+  { label: '低', value: 'low' },
+  { label: '中', value: 'medium' },
+  { label: '高', value: 'high' },
+  { label: '极高', value: 'xhigh' },
+]
 const operatingPointOptions = [
   { label: '默认', value: 'default' },
   { label: '宽松', value: 'relaxed' },
@@ -284,6 +293,7 @@ async function runAccount(accountId: string, settings: {
   modelId: string
   operatingPoint: OperatingPoint
   rounds: number
+  reasoningEffort: string
 }) {
   if (stopRequested.value) {
     setRow(accountId, { phase: 'stopped' })
@@ -297,6 +307,7 @@ async function runAccount(accountId: string, settings: {
       modelId: settings.modelId,
       operatingPoint: settings.operatingPoint,
       rounds: settings.rounds,
+      reasoningEffort: settings.reasoningEffort,
     })
     upsertRun(run)
     setRow(accountId, {
@@ -355,6 +366,7 @@ async function onStartBatch() {
     modelId: modelId.value,
     operatingPoint: operatingPoint.value,
     rounds: rounds.value,
+    reasoningEffort: reasoningEffort.value,
   }
   const limit = Math.min(10, Math.max(1, concurrency.value))
   stopRequested.value = false
@@ -488,6 +500,10 @@ onBeforeUnmount(() => {
         <label class="setting setting-narrow">
           <span>并发数量</span>
           <ZSelect v-model="concurrency" :options="concurrencyOptions" :disabled="batchRunning" />
+        </label>
+        <label class="setting setting-narrow">
+          <span>思考档位</span>
+          <ZSelect v-model="reasoningEffort" :options="reasoningEffortOptions" :disabled="batchRunning" />
         </label>
         <label class="setting setting-narrow">
           <span>归因档位</span>

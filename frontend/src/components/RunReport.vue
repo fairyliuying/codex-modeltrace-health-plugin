@@ -114,7 +114,7 @@ async function copyDiagnosticSummary() {
     `ModelTrace 诊断摘要 · ${r.id}`,
     `账号: ${r.accountLabel} | Key: ${r.clientKeyName} | 请求模型: ${r.modelId}`,
     `状态: ${statusLabel(r.status)} | 有效样本: ${r.validSequences.length}/${r.targetValid} | 尝试: ${r.attempts.length}/${r.targetValid + r.retryBudget}`,
-    `指纹库: ${r.bankSource === 'override' ? '热更新' : '内置'} (${r.bankCommit.slice(0, 7)}) | 档位: ${operatingPointLabel(r.operatingPoint)}`,
+    `指纹库: ${r.bankSource === 'override' ? '热更新' : '内置'} (${r.bankCommit.slice(0, 7)}) | 档位: ${operatingPointLabel(r.operatingPoint)} | 思考: ${r.reasoningEffort || 'low'}`,
   ]
   if (a) {
     lines.push(
