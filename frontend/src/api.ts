@@ -26,21 +26,162 @@ export interface BankInfo {
   models: BankModel[]
   sourceRepository: string
   sourceCommit: string
+  activeSource: 'embedded' | 'override' | string
+  embeddedCommit: string
+  updatedAtMs?: number | null
+  sha256?: string | null
+}
+
+export interface BankCheckState {
+  sourceCommit: string
+  checkedAtMs: number
+  latestCommit: string
+}
+
+export interface BankUpdateCheck {
+  currentCommit: string
+  embeddedCommit: string
+  activeSource: string
+  latestCommit: string
+  latestDate: string | null
+  latestMessage: string | null
+  updateAvailable: boolean
+  compareUrl: string
+}
+
+export type RunStatus = 'ready' | 'running' | 'paused' | 'completed' | 'stopped'
+export type AttemptOutcome = 'accepted' | 'insufficient' | 'error'
+export type OperatingPoint = 'default' | 'relaxed' | 'strict'
+
+export interface Challenge {
+  id: string
+  round: number
+  expectedCount: number
+  prompt: string
+}
+
+export interface AttemptRecord {
+  attempt: number
+  round: number
+  challengeId: string
+  expectedCount: number
+  parsedCount: number
+  minimumCount: number
+  outcome: AttemptOutcome
+  requestId?: string | null
+  responseModel?: string | null
+  excerpt?: string | null
+  excerptTruncated: boolean
+  errorMessage?: string | null
+  durationMs: number
+  createdAtMs: number
+}
+
+export interface Thresholds {
+  tauAbs: number
+  domRival: number
+  domU: number
+}
+
+export interface DecisionChecks {
+  tauAbs: boolean
+  domRival: boolean
+  domU: boolean
+}
+
+export interface CandidateResult {
+  modelId: string
+  displayName: string
+  family: string
+  familyName: string
+  probability: number
+  inLibraryProbability: number
+  conditionalProbability: number
+  score: number
+  profileSimilarity: number
+}
+
+export interface FamilyProbability {
+  family: string
+  displayName: string
+  probability: number
+}
+
+export interface Diagnostic {
+  index: number
+  parsedNumbers: number
+  minimumNumbers: number
+  accepted: boolean
+}
+
+export interface Calibration {
+  queries: string
+  beta: number
+  cvAccuracy: number | null
+}
+
+export interface Analysis {
+  prediction: string
+  predictionName: string
+  probability: number
+  inLibraryProbability: number
+  decision: 'accept' | 'reject' | string
+  acceptedModel: string | null
+  acceptedModelName: string
+  rejectReason: string | null
+  rejectReasonZh: string | null
+  unknownProbability: number
+  knownTotalProbability: number
+  runnerUpCandidate: string | null
+  runnerUpProbability: number
+  rivalDominanceRatio: number
+  unknownDominanceRatio: number
+  decisionChecks: DecisionChecks
+  operatingPoint: string
+  thresholds: Thresholds
+  usedOutputs: number
+  results: CandidateResult[]
+  diagnostics: Diagnostic[]
+  familyPrediction: string
+  familyPredictionName: string
+  familyProbability: number
+  familyProbabilities: FamilyProbability[]
+  calibration: Calibration
+  method: string
+}
+
+export interface RunRecord {
+  id: string
+  slot: number
+  status: RunStatus
+  accountId: string
+  accountLabel: string
+  clientKeyId: string
+  clientKeyName: string
+  modelId: string
+  operatingPoint: OperatingPoint | string
+  bankCommit: string
+  bankSource: string
+  targetValid: number
+  retryBudget: number
+  retriesUsed: number
+  currentRound: number
+  challenges: Challenge[]
+  attempts: AttemptRecord[]
+  validSequences: number[][]
+  analysis?: Analysis | null
+  lastError?: string | null
+  createdAtMs: number
+  updatedAtMs: number
+  finishedAtMs?: number | null
 }
 
 export interface Snapshot {
   accounts: AccountSummary[]
   keys: KeySummary[]
   bank: BankInfo
-}
-
-export interface BankUpdateCheck {
-  currentCommit: string
-  latestCommit: string
-  latestDate: string | null
-  latestMessage: string | null
-  updateAvailable: boolean
-  compareUrl: string
+  lastUpdateCheck: BankCheckState | null
+  runs: RunRecord[]
 }
 
 async function requestJson<T>(method: string, path: string, data?: unknown): Promise<T> {
@@ -84,4 +225,46 @@ export async function fetchModels(clientKeyId: string): Promise<string[]> {
 
 export function checkBankUpdate(): Promise<BankUpdateCheck> {
   return requestJson<BankUpdateCheck>('POST', 'api/bank/check-update', {})
+}
+
+export function updateBank(commit?: string): Promise<BankInfo> {
+  return requestJson<BankInfo>('POST', 'api/bank/update', commit ? { commit } : {})
+}
+
+export function rollbackBank(): Promise<BankInfo> {
+  return requestJson<BankInfo>('POST', 'api/bank/rollback', {})
+}
+
+export async function fetchRuns(): Promise<RunRecord[]> {
+  const result = await requestJson<{ runs: RunRecord[] }>('GET', 'api/runs')
+  return result.runs
+}
+
+export function startRun(params: {
+  accountId: string
+  clientKeyId: string
+  modelId: string
+  operatingPoint: OperatingPoint
+}): Promise<RunRecord> {
+  return requestJson<RunRecord>('POST', 'api/runs/start', params)
+}
+
+export function stepRun(runId: string): Promise<RunRecord> {
+  return requestJson<RunRecord>('POST', 'api/runs/step', { runId })
+}
+
+export function pauseRun(runId: string): Promise<RunRecord> {
+  return requestJson<RunRecord>('POST', 'api/runs/pause', { runId })
+}
+
+export function resumeRun(runId: string): Promise<RunRecord> {
+  return requestJson<RunRecord>('POST', 'api/runs/resume', { runId })
+}
+
+export function stopRun(runId: string): Promise<RunRecord> {
+  return requestJson<RunRecord>('POST', 'api/runs/stop', { runId })
+}
+
+export function deleteRun(runId: string): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>('POST', 'api/runs/delete', { runId })
 }
