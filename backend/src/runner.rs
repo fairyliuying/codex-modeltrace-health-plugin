@@ -15,9 +15,13 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const RUNS_NAMESPACE: &str = "runs";
+/// 同一插件进程内串行化 runs 槽位的分配与 CAS 写入。只覆盖状态读写，不覆盖模型调用。
+static RUNS_LOCK: Mutex<()> = Mutex::const_new(());
+const CAS_RETRIES: usize = 8;
 pub(crate) const MAX_RUN_SLOTS: u8 = 128;
 pub(crate) const DEFAULT_ROUNDS: usize = 3;
 pub(crate) const MIN_ROUNDS: usize = 1;
@@ -516,34 +520,76 @@ pub(crate) async fn allocate_slot(
     host: &HostClient,
     account_id: &str,
 ) -> Result<(u8, Option<u64>), RunError> {
+    let mut views = Vec::with_capacity(MAX_RUN_SLOTS as usize);
+    for slot in 0..MAX_RUN_SLOTS {
+        let result = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(slot)).await?;
+        views.push(match result.record {
+            None => SlotView::Empty { slot },
+            Some(record) => match serde_json::from_value::<RunRecord>(record.value) {
+                Ok(run) => SlotView::Occupied {
+                    slot,
+                    version: record.version,
+                    account_id: run.account_id,
+                    terminal: run.status.is_terminal(),
+                    created_at_ms: run.created_at_ms,
+                },
+                Err(_) => SlotView::Corrupt {
+                    slot,
+                    version: record.version,
+                },
+            },
+        });
+    }
+    choose_slot(&views, account_id)
+}
+
+#[derive(Debug, Clone)]
+enum SlotView {
+    Empty { slot: u8 },
+    Corrupt { slot: u8, version: u64 },
+    Occupied {
+        slot: u8,
+        version: u64,
+        account_id: String,
+        terminal: bool,
+        created_at_ms: u64,
+    },
+}
+
+fn choose_slot(views: &[SlotView], account_id: &str) -> Result<(u8, Option<u64>), RunError> {
     let mut same_account: Option<(u8, u64)> = None;
     let mut oldest_finished: Option<(u8, u64, u64)> = None;
     let mut empty: Option<u8> = None;
-    for slot in 0..MAX_RUN_SLOTS {
-        let result = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(slot)).await?;
-        match result.record {
-            None => {
+    for view in views {
+        match view {
+            SlotView::Empty { slot } => {
                 if empty.is_none() {
-                    empty = Some(slot);
+                    empty = Some(*slot);
                 }
             }
-            Some(record) => {
-                if let Ok(run) = serde_json::from_value::<RunRecord>(record.value) {
-                    if run.account_id == account_id && same_account.is_none() {
-                        same_account = Some((slot, record.version));
-                    }
-                    if run.status.is_terminal() {
-                        match oldest_finished {
-                            None => oldest_finished = Some((slot, record.version, run.created_at_ms)),
-                            Some((_, _, oldest_ts)) if run.created_at_ms < oldest_ts => {
-                                oldest_finished = Some((slot, record.version, run.created_at_ms));
-                            }
-                            _ => {}
+            SlotView::Corrupt { slot, version } => {
+                if empty.is_none() {
+                    return Ok((*slot, Some(*version)));
+                }
+            }
+            SlotView::Occupied {
+                slot,
+                version,
+                account_id: owner,
+                terminal,
+                created_at_ms,
+            } => {
+                if owner == account_id && same_account.is_none() {
+                    same_account = Some((*slot, *version));
+                }
+                if *terminal {
+                    match oldest_finished {
+                        None => oldest_finished = Some((*slot, *version, *created_at_ms)),
+                        Some((_, _, oldest_ts)) if *created_at_ms < oldest_ts => {
+                            oldest_finished = Some((*slot, *version, *created_at_ms));
                         }
+                        _ => {}
                     }
-                } else if empty.is_none() {
-                    // 无法解析的损坏槽位可直接复用。
-                    return Ok((slot, Some(record.version)));
                 }
             }
         }
@@ -597,22 +643,34 @@ pub(crate) async fn start_run(
     rounds: usize,
 ) -> Result<RunRecord, RunError> {
     let active_bank = bank::active_bank(host).await;
-    let (slot, expected_version) = allocate_slot(host, &account_id).await?;
-    let run = new_run_record(
-        slot,
-        account_id,
-        account_label,
-        client_key_id,
-        client_key_name,
-        model_id,
-        operating_point,
-        reasoning_effort,
-        rounds,
-        &active_bank.info,
-        current_time_ms(),
-    );
-    save_run(host, &run, expected_version).await?;
-    Ok(run)
+    let _guard = RUNS_LOCK.lock().await;
+    let mut last_conflict = None;
+    for _ in 0..CAS_RETRIES {
+        let (slot, expected_version) = allocate_slot(host, &account_id).await?;
+        let run = new_run_record(
+            slot,
+            account_id.clone(),
+            account_label.clone(),
+            client_key_id.clone(),
+            client_key_name.clone(),
+            model_id.clone(),
+            operating_point,
+            reasoning_effort,
+            rounds,
+            &active_bank.info,
+            current_time_ms(),
+        );
+        match save_run(host, &run, expected_version).await {
+            Ok(_) => return Ok(run),
+            Err(err) if err.code == ErrorCode::Conflict => {
+                last_conflict = Some(err);
+            }
+            Err(err) => return Err(RunError::Host(err)),
+        }
+    }
+    Err(last_conflict.map(RunError::Host).unwrap_or_else(|| {
+        RunError::Conflict("检测记录并发更新冲突，请刷新后重试".to_owned())
+    }))
 }
 
 /// 执行单步探测：仅在 `status == Running` 时通过 `host.model.execute_stream` 发送当前轮挑战，
@@ -629,7 +687,8 @@ pub(crate) async fn step_run(host: &HostClient, run_id: &str) -> Result<RunRecor
         let mut finished = run;
         finalize_run(&mut finished, current_time_ms());
         finished.updated_at_ms = current_time_ms();
-        save_run(host, &finished, Some(version)).await?;
+        let _guard = RUNS_LOCK.lock().await;
+        save_run_retrying(host, &finished, version).await?;
         return Ok(finished);
     }
 
@@ -676,8 +735,9 @@ pub(crate) async fn step_run(host: &HostClient, run_id: &str) -> Result<RunRecor
     let active_bank = bank::active_bank(host).await;
     let now = current_time_ms();
 
-    // 重新读取当前槽位以感知并发暂停/停止，并最多重试 1 次 CAS。
-    for _ in 0..2 {
+    // 重新读取当前槽位以感知并发暂停/停止。模型调用已经结束，这里只锁状态写回。
+    let _guard = RUNS_LOCK.lock().await;
+    for _ in 0..CAS_RETRIES {
         let latest = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(run.slot)).await?;
         let Some(record) = latest.record else {
             return Err(RunError::NotFound("检测记录已被删除".to_owned()));
@@ -749,19 +809,27 @@ pub(crate) async fn stop_run(host: &HostClient, run_id: &str) -> Result<RunRecor
 }
 
 pub(crate) async fn delete_run(host: &HostClient, run_id: &str) -> Result<bool, RunError> {
-    let Some((run, version)) = find_run_by_id(host, run_id).await? else {
-        return Ok(false);
-    };
-    let deleted = host_calls::delete_state(
-        host,
-        &StateDeleteRequest {
-            namespace: RUNS_NAMESPACE.to_owned(),
-            key: slot_key(run.slot),
-            expected_version: version,
-        },
-    )
-    .await?;
-    Ok(deleted.deleted)
+    let _guard = RUNS_LOCK.lock().await;
+    for _ in 0..CAS_RETRIES {
+        let Some((run, version)) = find_run_by_id(host, run_id).await? else {
+            return Ok(false);
+        };
+        match host_calls::delete_state(
+            host,
+            &StateDeleteRequest {
+                namespace: RUNS_NAMESPACE.to_owned(),
+                key: slot_key(run.slot),
+                expected_version: version,
+            },
+        )
+        .await
+        {
+            Ok(deleted) => return Ok(deleted.deleted),
+            Err(err) if err.code == ErrorCode::Conflict => continue,
+            Err(err) => return Err(RunError::Host(err)),
+        }
+    }
+    Err(RunError::Conflict("检测记录并发更新冲突，请刷新后重试".to_owned()))
 }
 
 async fn transition_status(
@@ -769,12 +837,45 @@ async fn transition_status(
     run_id: &str,
     mutate: impl Fn(&mut RunRecord, u64) -> Result<(), RunError>,
 ) -> Result<RunRecord, RunError> {
-    let (mut run, version) = find_run_by_id(host, run_id)
-        .await?
-        .ok_or_else(|| RunError::NotFound("未找到对应的检测记录".to_owned()))?;
-    mutate(&mut run, current_time_ms())?;
-    save_run(host, &run, Some(version)).await?;
-    Ok(run)
+    let _guard = RUNS_LOCK.lock().await;
+    for _ in 0..CAS_RETRIES {
+        let (mut run, version) = find_run_by_id(host, run_id)
+            .await?
+            .ok_or_else(|| RunError::NotFound("未找到对应的检测记录".to_owned()))?;
+        mutate(&mut run, current_time_ms())?;
+        match save_run(host, &run, Some(version)).await {
+            Ok(_) => return Ok(run),
+            Err(err) if err.code == ErrorCode::Conflict => continue,
+            Err(err) => return Err(RunError::Host(err)),
+        }
+    }
+    Err(RunError::Conflict("检测记录并发更新冲突，请刷新后重试".to_owned()))
+}
+
+async fn save_run_retrying(
+    host: &HostClient,
+    run: &RunRecord,
+    mut version: u64,
+) -> Result<(), RunError> {
+    for _ in 0..CAS_RETRIES {
+        match save_run(host, run, Some(version)).await {
+            Ok(_) => return Ok(()),
+            Err(err) if err.code == ErrorCode::Conflict => {
+                let latest = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(run.slot)).await?;
+                let Some(record) = latest.record else {
+                    return Err(RunError::NotFound("检测记录已被删除".to_owned()));
+                };
+                let latest_run: RunRecord = serde_json::from_value(record.value)
+                    .map_err(|_| PluginFault::new(ErrorCode::Fault, "检测记录解码失败"))?;
+                if latest_run.id != run.id {
+                    return Err(RunError::Conflict("检测槽位已被新任务复用".to_owned()));
+                }
+                version = record.version;
+            }
+            Err(err) => return Err(RunError::Host(err)),
+        }
+    }
+    Err(RunError::Conflict("检测记录并发更新冲突，请刷新后重试".to_owned()))
 }
 
 fn make_excerpt(text: &str, max_bytes: usize) -> (String, bool) {
@@ -1024,5 +1125,105 @@ mod tests {
         assert_eq!(run.current_round, 0);
         assert_eq!(run.retries_used, 1);
         assert_eq!(run.attempts[0].outcome, AttemptOutcome::Insufficient);
+    }
+
+    #[derive(Clone)]
+    struct MemSlot {
+        version: u64,
+        account_id: String,
+    }
+
+    fn mem_views(slots: &[Option<MemSlot>]) -> Vec<SlotView> {
+        slots
+            .iter()
+            .enumerate()
+            .map(|(slot, value)| match value {
+                None => SlotView::Empty { slot: slot as u8 },
+                Some(record) => SlotView::Occupied {
+                    slot: slot as u8,
+                    version: record.version,
+                    account_id: record.account_id.clone(),
+                    terminal: false,
+                    created_at_ms: 1,
+                },
+            })
+            .collect()
+    }
+
+    fn cas_create(slots: &mut [Option<MemSlot>], slot: u8, expected: Option<u64>, account: &str) -> bool {
+        let current = &slots[slot as usize];
+        let matches = match (current, expected) {
+            (None, None) => true,
+            (Some(record), Some(version)) => record.version == version,
+            _ => false,
+        };
+        if !matches {
+            return false;
+        }
+        let version = current.as_ref().map(|record| record.version + 1).unwrap_or(1);
+        slots[slot as usize] = Some(MemSlot {
+            version,
+            account_id: account.to_owned(),
+        });
+        true
+    }
+
+    fn start_with_retry(slots: &mut [Option<MemSlot>], account: &str) -> u8 {
+        for _ in 0..CAS_RETRIES {
+            let (slot, expected) = choose_slot(&mem_views(slots), account).unwrap();
+            if cas_create(slots, slot, expected, account) {
+                return slot;
+            }
+        }
+        panic!("CAS retries exhausted for {account}");
+    }
+
+    #[test]
+    fn concurrent_starts_retry_cas_without_losing_other_accounts() {
+        let mut slots = vec![None; 8];
+        // 三个并发启动都先看到同一个空槽位，模拟第一次点击并发数为 3 的竞态。
+        let first = choose_slot(&mem_views(&slots), "acct-a").unwrap();
+        let second = choose_slot(&mem_views(&slots), "acct-b").unwrap();
+        let third = choose_slot(&mem_views(&slots), "acct-c").unwrap();
+        assert_eq!(first.0, second.0);
+        assert_eq!(second.0, third.0);
+        assert!(cas_create(&mut slots, first.0, first.1, "acct-a"));
+        assert!(!cas_create(&mut slots, second.0, second.1, "acct-b"));
+        assert!(!cas_create(&mut slots, third.0, third.1, "acct-c"));
+
+        let slot_b = start_with_retry(&mut slots, "acct-b");
+        let slot_c = start_with_retry(&mut slots, "acct-c");
+        assert_ne!(slot_b, first.0);
+        assert_ne!(slot_c, first.0);
+        assert_ne!(slot_b, slot_c);
+
+        let owners: Vec<_> = slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|record| record.account_id.clone()))
+            .collect();
+        assert_eq!(owners.len(), 3);
+        assert!(owners.contains(&"acct-a".to_owned()));
+        assert!(owners.contains(&"acct-b".to_owned()));
+        assert!(owners.contains(&"acct-c".to_owned()));
+    }
+
+    #[test]
+    fn concurrent_updates_retry_and_keep_both_records() {
+        let mut slots = vec![
+            Some(MemSlot { version: 1, account_id: "acct-a".to_owned() }),
+            Some(MemSlot { version: 1, account_id: "acct-b".to_owned() }),
+        ];
+        // 两个不同槽位的更新互不影响。
+        assert!(cas_create(&mut slots, 0, Some(1), "acct-a"));
+        assert!(cas_create(&mut slots, 1, Some(1), "acct-b"));
+        assert_eq!(slots[0].as_ref().unwrap().account_id, "acct-a");
+        assert_eq!(slots[1].as_ref().unwrap().account_id, "acct-b");
+
+        // 同一槽位的过期版本冲突后，重读新版本再写，不会丢掉该槽位记录。
+        assert!(!cas_create(&mut slots, 0, Some(1), "acct-a"));
+        let fresh = slots[0].as_ref().unwrap().version;
+        assert!(cas_create(&mut slots, 0, Some(fresh), "acct-a"));
+        assert_eq!(slots[1].as_ref().unwrap().account_id, "acct-b");
+        assert_eq!(slots.iter().filter(|slot| slot.is_some()).count(), 2);
     }
 }
