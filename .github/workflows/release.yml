@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的版本 tag，例如 v0.1.5。留空则使用当前 ref，且不会创建 Release。"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tag and tests
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      source_ref: ${{ steps.meta.outputs.source_ref }}
+    steps:
+      - name: Resolve source ref
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            echo "source_ref=${INPUT_TAG}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${INPUT_TAG}" >> "${GITHUB_OUTPUT}"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "source_ref=${GITHUB_REF}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "source_ref=${GITHUB_REF}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.source_ref }}
+          fetch-depth: 0
+
+      - name: Require the commit to be on main
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          commit="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor "${commit}" origin/main; then
+            echo "提交 ${commit} 不在 origin/main 上" >&2
+            exit 1
+          fi
+
+      - name: Match tag to plugin.json version
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "当前不是版本 tag，跳过版本号比对"
+            exit 0
+          fi
+          version="$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')"
+          if [ "${RELEASE_TAG}" != "v${version}" ]; then
+            echo "tag ${RELEASE_TAG} 与 plugin.json 版本 ${version} 不一致" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.6.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Test and lint backend
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path backend/Cargo.toml --locked
+          cargo clippy --manifest-path backend/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Check frontend
+        run: |
+          set -euo pipefail
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend exec vue-tsc --noEmit
+          pnpm --dir frontend build
+
+  package:
+    name: Package ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.source_ref }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.6.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build cpr-plugin from pinned SDK revision
+        run: |
+          set -euo pipefail
+          rev="$(python3 -c 'import re; text=open("backend/Cargo.toml").read(); m=re.search(r"gateway-plugin-sdk\s*=\s*\{[^}]*rev\s*=\s*\"([0-9a-f]+)\"", text); assert m, "missing sdk rev"; print(m.group(1))')"
+          echo "gateway-plugin-sdk rev: ${rev}"
+          src="${RUNNER_TEMP}/codex-proxy-rs"
+          git clone --filter=blob:none https://github.com/zyycn/codex-proxy-rs.git "${src}"
+          git -C "${src}" checkout --detach "${rev}"
+          cargo install --path "${src}/backend/apps/plugin-cli" --locked --root "${RUNNER_TEMP}/cpr-plugin"
+          echo "${RUNNER_TEMP}/cpr-plugin/bin" >> "${GITHUB_PATH}"
+
+      - name: Package
+        run: ./scripts/package.sh "${{ matrix.target }}"
+
+      - name: Verify checksum
+        run: |
+          set -euo pipefail
+          cd dist
+          archive="fairyliuying.modeltrace-health-$(python3 -c 'import json; print(json.load(open("../plugin.json"))["version"])')-${{ matrix.target }}.tar.gz"
+          test -f "${archive}"
+          test -f "${archive}.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "${archive}.sha256"
+          else
+            shasum -a 256 -c "${archive}.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, package]
+    if: startsWith(needs.verify.outputs.release_tag, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build checksums.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -1 *.tar.gz *.tar.gz.sha256
+          test "$(ls -1 *.tar.gz | wc -l)" -eq 3
+          cat *.tar.gz.sha256 > checksums.txt
+          sha256sum -c checksums.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" ./*.tar.gz ./*.tar.gz.sha256 checksums.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" ./*.tar.gz ./*.tar.gz.sha256 checksums.txt --repo "${GITHUB_REPOSITORY}" --title "${RELEASE_TAG}" --generate-notes --verify-tag
+          fi
