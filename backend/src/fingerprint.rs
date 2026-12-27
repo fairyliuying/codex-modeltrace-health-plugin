@@ -47,14 +47,16 @@ pub(crate) mod score;
 )]
 pub(crate) mod tables;
 
-use decode::{decode_portable_bank, DecodedBank};
+use decode::{try_decode_portable_bank, DecodedBank};
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tables::{DIMENSION, VALUE_MAX, VALUE_MIN};
 
 const ALPHA: f64 = 0.5;
 
 /// 运营档位阈值（上游 OPERATING_POINTS）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Thresholds {
     pub tau_abs: f64,
     pub dom_rival: f64,
@@ -172,7 +174,8 @@ pub fn js_similarity(left: &[u64], right: &[u64]) -> f64 {
     1.0 - (js.max(0.0) / std::f64::consts::LN_2).sqrt()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CandidateResult {
     pub model_id: String,
     pub display_name: String,
@@ -188,7 +191,8 @@ pub struct CandidateResult {
     pub profile_similarity: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Diagnostic {
     pub index: usize,
     pub parsed_numbers: usize,
@@ -196,28 +200,32 @@ pub struct Diagnostic {
     pub accepted: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DecisionChecks {
     pub tau_abs: bool,
     pub dom_rival: bool,
     pub dom_u: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FamilyProbability {
     pub family: String,
     pub display_name: String,
     pub probability: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Calibration {
     pub queries: String,
     pub beta: f64,
     pub cv_accuracy: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Analysis {
     pub prediction: String,
     pub prediction_name: String,
@@ -258,54 +266,116 @@ struct ModelMeta {
     counts: Vec<u64>,
 }
 
-struct EmbeddedBank {
+/// 已通过 v6_portable 兼容门禁并完成张量解码的指纹库。
+pub struct LoadedBank {
     decoded: DecodedBank,
     models: Vec<ModelMeta>,
     calibration: Vec<(String, f64, Option<f64>)>,
 }
 
-fn embedded_bank() -> &'static EmbeddedBank {
-    static BANK: OnceLock<EmbeddedBank> = OnceLock::new();
-    BANK.get_or_init(|| {
-        let raw: serde_json::Value =
-            serde_json::from_str(crate::bank::bank_json()).expect("内置指纹库 JSON 应可解析");
-        let decoded = decode_portable_bank(&raw["v6_portable"]);
-        let models = raw["models"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .map(|m| ModelMeta {
-                        id: m["id"].as_str().unwrap_or_default().to_owned(),
-                        display_name: m["display_name"].as_str().unwrap_or_default().to_owned(),
-                        family: m["family"].as_str().unwrap_or("models").to_owned(),
-                        family_name: m["family_name"].as_str().unwrap_or_default().to_owned(),
-                        counts: m["counts"]
-                            .as_array()
-                            .map(|cs| cs.iter().map(|c| c.as_u64().unwrap_or(0)).collect())
-                            .unwrap_or_default(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let calibration = raw["calibration"]
-            .as_object()
-            .map(|obj| {
-                obj.iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            v["beta"].as_f64().unwrap_or(1.0),
-                            v["cv_accuracy"].as_f64(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        EmbeddedBank {
-            decoded,
-            models,
-            calibration,
+/// 解析并校验指纹库 JSON（v6_portable 解码兼容门禁）。
+///
+/// 校验项：JSON 语法、v6_portable 张量安全解码、候选模型与 present_sources 一致、
+/// counts 维度为 355，以及一次合成样本冒烟打分确认输出概率有限。
+pub fn parse_and_validate_bank(json_str: &str) -> Result<LoadedBank, String> {
+    let raw: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("指纹库 JSON 解析失败：{e}"))?;
+    let portable = raw
+        .get("v6_portable")
+        .ok_or_else(|| "指纹库缺少 v6_portable 字段，与当前插件 v6 算法不兼容".to_owned())?;
+    let decoded = try_decode_portable_bank(portable)?;
+
+    let models_arr = raw
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| "指纹库缺少非空 models 列表".to_owned())?;
+
+    let mut models = Vec::with_capacity(models_arr.len());
+    for (idx, m) in models_arr.iter().enumerate() {
+        let id = m
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("models[{idx}] 缺少 id"))?
+            .to_owned();
+        if !decoded.present_sources.iter().any(|s| s == &id) {
+            return Err(format!("models[{idx}] ({id}) 未出现在 v6_portable.present_sources 中"));
         }
+        let display_name = m
+            .get("display_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&id)
+            .to_owned();
+        let family = m
+            .get("family")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("models")
+            .to_owned();
+        let family_name = m
+            .get("family_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let counts: Vec<u64> = m
+            .get("counts")
+            .and_then(serde_json::Value::as_array)
+            .map(|cs| cs.iter().map(|c| c.as_u64().unwrap_or(0)).collect())
+            .unwrap_or_default();
+        if counts.len() != DIMENSION {
+            return Err(format!(
+                "models[{idx}] ({id}) counts 维度为 {}，期望 {DIMENSION}",
+                counts.len()
+            ));
+        }
+        models.push(ModelMeta {
+            id,
+            display_name,
+            family,
+            family_name,
+            counts,
+        });
+    }
+
+    let calibration = raw
+        .get("calibration")
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v["beta"].as_f64().unwrap_or(1.0),
+                        v["cv_accuracy"].as_f64(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 合成样本冒烟打分：确认新库在当前 v6 打分器下输出有限概率。
+    let smoke_seq: Vec<u32> = (0..120).map(|i| ((i * 7 + 3) % 355 + 1) as u32).collect();
+    let smoke = score::score_v6_portable_packet(&[smoke_seq], &decoded, 0.46, 1.65, 1.40)
+        .map_err(|e| format!("v6_portable 兼容门禁打分失败：{e}"))?;
+    if !smoke.unknown_probability.is_finite()
+        || smoke.known_probabilities.iter().any(|p| !p.is_finite())
+        || smoke.known_probabilities.len() != decoded.m
+    {
+        return Err("v6_portable 兼容门禁输出非法数值（NaN/Inf 或维度不匹配）".to_owned());
+    }
+
+    Ok(LoadedBank {
+        decoded,
+        models,
+        calibration,
+    })
+}
+
+/// 内置指纹库解码缓存。
+pub fn embedded_loaded_bank() -> &'static LoadedBank {
+    static BANK: OnceLock<LoadedBank> = OnceLock::new();
+    BANK.get_or_init(|| {
+        parse_and_validate_bank(crate::bank::bank_json()).expect("内置指纹库应通过 v6_portable 校验")
     })
 }
 
@@ -321,11 +391,11 @@ fn analyze_valid(
     valid: Vec<Vec<u32>>,
     diagnostics: Vec<Diagnostic>,
     operating_point: &str,
+    bank: &LoadedBank,
 ) -> Result<Analysis, String> {
     if valid.is_empty() {
         return Err("没有可用回答：请粘贴完整数字序列；拒答或严重截断的回答不会计入。".to_owned());
     }
-    let bank = embedded_bank();
     let (op_id, thresholds) = resolve_thresholds(operating_point);
 
     let mut pooled_counts = vec![0u64; DIMENSION];
@@ -499,6 +569,15 @@ pub fn analyze_outputs_with(
     outputs: &[(String, usize)],
     operating_point: &str,
 ) -> Result<Analysis, String> {
+    analyze_outputs_with_bank(outputs, operating_point, embedded_loaded_bank())
+}
+
+/// 使用指定已解码指纹库对多轮文本回答做归因。
+pub fn analyze_outputs_with_bank(
+    outputs: &[(String, usize)],
+    operating_point: &str,
+    bank: &LoadedBank,
+) -> Result<Analysis, String> {
     let mut valid = Vec::new();
     let mut diagnostics = Vec::new();
     for (index, (text, expected)) in outputs.iter().enumerate() {
@@ -519,11 +598,20 @@ pub fn analyze_outputs_with(
             valid.push(numbers);
         }
     }
-    analyze_valid(valid, diagnostics, operating_point)
+    analyze_valid(valid, diagnostics, operating_point, bank)
 }
 
 /// 对已解析的数字序列做指纹归因（期望个数取序列长度）。
 pub fn analyze_sequences(sequences: &[Vec<u32>]) -> Result<Analysis, String> {
+    analyze_sequences_with_bank(sequences, "default", embedded_loaded_bank())
+}
+
+/// 使用指定已解码指纹库对已解析数字序列做归因。
+pub fn analyze_sequences_with_bank(
+    sequences: &[Vec<u32>],
+    operating_point: &str,
+    bank: &LoadedBank,
+) -> Result<Analysis, String> {
     let mut valid = Vec::new();
     let mut diagnostics = Vec::new();
     for (index, seq) in sequences.iter().enumerate() {
@@ -544,7 +632,7 @@ pub fn analyze_sequences(sequences: &[Vec<u32>]) -> Result<Analysis, String> {
             valid.push(numbers);
         }
     }
-    analyze_valid(valid, diagnostics, "default")
+    analyze_valid(valid, diagnostics, operating_point, bank)
 }
 
 #[cfg(test)]

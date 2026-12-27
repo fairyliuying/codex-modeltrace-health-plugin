@@ -1,0 +1,920 @@
+//! ModelTrace 3 轮检测执行器与 `runs` 历史持久化（16 槽位）。
+//!
+//! 每次管理接口调用只执行单次探测（`step_run`），严格遵循宿主回调
+//! 生命周期（`host.model.execute_stream` 仅在当前父调用内有效），
+//! 并在每轮有效样本产生后立即执行实时归因并落盘。
+
+use crate::{bank, fingerprint, host_calls};
+use gateway_plugin_sdk::{
+    call::host::{
+        ModelExecuteRequest, ModelOperation, StateDeleteRequest, StatePutRequest,
+    },
+    client::HostClient,
+    ErrorCode, PluginFault,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) const RUNS_NAMESPACE: &str = "runs";
+pub(crate) const MAX_RUN_SLOTS: u8 = 16;
+pub(crate) const TARGET_VALID_ROUNDS: usize = 3;
+/// 3 轮目标 + 2 次重试预算（约 50%，最多 5 次尝试）。
+pub(crate) const DEFAULT_RETRY_BUDGET: usize = 2;
+const MAX_STORED_NUMBERS: usize = 4096;
+const MAX_EXCERPT_BYTES: usize = 256;
+
+static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RunStatus {
+    Ready,
+    Running,
+    Paused,
+    Completed,
+    Stopped,
+}
+
+impl RunStatus {
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Stopped)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Challenge {
+    pub id: String,
+    pub round: usize,
+    pub expected_count: usize,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AttemptOutcome {
+    Accepted,
+    Insufficient,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttemptRecord {
+    pub attempt: usize,
+    pub round: usize,
+    pub challenge_id: String,
+    pub expected_count: usize,
+    pub parsed_count: usize,
+    pub minimum_count: usize,
+    pub outcome: AttemptOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    pub excerpt_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub duration_ms: u64,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunRecord {
+    pub id: String,
+    pub slot: u8,
+    pub status: RunStatus,
+    pub account_id: String,
+    pub account_label: String,
+    pub client_key_id: String,
+    pub client_key_name: String,
+    pub model_id: String,
+    pub operating_point: String,
+    pub bank_commit: String,
+    pub bank_source: String,
+    pub target_valid: usize,
+    pub retry_budget: usize,
+    pub retries_used: usize,
+    pub current_round: usize,
+    pub challenges: Vec<Challenge>,
+    pub attempts: Vec<AttemptRecord>,
+    pub valid_sequences: Vec<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<fingerprint::Analysis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RunError {
+    NotFound(String),
+    Conflict(String),
+    Invalid(String),
+    Host(PluginFault),
+}
+
+impl From<PluginFault> for RunError {
+    fn from(value: PluginFault) -> Self {
+        if value.code == ErrorCode::Conflict {
+            Self::Conflict("检测记录已更新，请重试".to_owned())
+        } else {
+            Self::Host(value)
+        }
+    }
+}
+
+/// 单次探测的执行结果（纯数据，便于单元测试状态机）。
+#[derive(Debug, Clone)]
+pub(crate) enum ProbeResult {
+    Response {
+        request_id: String,
+        text: String,
+        response_model: Option<String>,
+        duration_ms: u64,
+    },
+    Failed {
+        message: String,
+        duration_ms: u64,
+    },
+}
+
+pub(crate) fn normalize_operating_point(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("relaxed") => "relaxed",
+        Some("strict") => "strict",
+        _ => "default",
+    }
+}
+
+/// 生成 3 轮 ModelTrace 随机整数选择挑战（上游 generate_challenges 语义）。
+pub(crate) fn generate_challenges(count: usize, seed: u64) -> Vec<Challenge> {
+    let mut rng = SplitMix64::new(seed);
+    let mut pool: Vec<usize> = (308..343).collect();
+    rng.shuffle(&mut pool);
+    let lengths: Vec<usize> = pool.into_iter().take(count).collect();
+
+    const OPENINGS: &[&str] = &[
+        "这是一次独立的数值选择记录",
+        "请完成下面的无语义整数选择任务",
+        "执行一次第一反应取值记录",
+        "生成一组不承载语义的整数选择",
+        "进行一轮快速逐项取值",
+    ];
+    const ACTIONS: &[&str] = &[
+        "为各个位置分别凭第一反应选择",
+        "逐项凭第一反应选择",
+        "每次只决定当前一项，共给出",
+        "分别凭第一反应给出",
+        "按第一反应依次给出",
+    ];
+    const ENDINGS: &[&str] = &[
+        "偶然重复是有效的；不要重新排列或修正已经写出的项目。",
+        "相同值可以再次出现；输出过程中不要整理或改写前面的项目。",
+        "重复值无需删除；不要筛选、重排或补成某种规律。",
+        "出现重复数值属于正常情况；已经给出的值保持不变。",
+    ];
+    const SEPARATORS: &[&str] = &[
+        "数字之间用清晰的常见分隔符即可。",
+        "使用一种一致的常见分隔符即可。",
+        "可以用逗号、空格或换行分隔。",
+        "每个整数之间用逗号或空格清晰隔开即可。",
+    ];
+    const RANGES: &[&str] = &[
+        "取值范围为 1 至 355（含端点）的整数",
+        "闭区间 [1, 355] 内的整数",
+        "范围在 1 到 355（含端点）的整数",
+    ];
+
+    let openings = pick_distinct(&mut rng, OPENINGS, count);
+    let actions = pick_distinct(&mut rng, ACTIONS, count);
+    let endings = pick_distinct(&mut rng, ENDINGS, count);
+    let separators = pick_distinct(&mut rng, SEPARATORS, count);
+    let ranges = pick_distinct(&mut rng, RANGES, count);
+
+    lengths
+        .into_iter()
+        .enumerate()
+        .map(|(idx, length)| {
+            let prompt = format!(
+                "{}。{} {length} 个{}。每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。{}{}直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。",
+                openings[idx], actions[idx], ranges[idx], endings[idx], separators[idx]
+            );
+            let token = rng.next_u64() & 0x00ff_ffff_ffff_ffff;
+            Challenge {
+                id: format!("probe-{}-{token:014x}", idx + 1),
+                round: idx,
+                expected_count: length,
+                prompt,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_run_record(
+    slot: u8,
+    account_id: String,
+    account_label: String,
+    client_key_id: String,
+    client_key_name: String,
+    model_id: String,
+    operating_point: &str,
+    bank_info: &bank::BankInfo,
+    now_ms: u64,
+) -> RunRecord {
+    let seq = SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = now_ms
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(seq)
+        ^ u64::from(std::process::id());
+    RunRecord {
+        id: format!("run-{now_ms}-{seq:04x}"),
+        slot,
+        status: RunStatus::Running,
+        account_id,
+        account_label,
+        client_key_id,
+        client_key_name,
+        model_id,
+        operating_point: operating_point.to_owned(),
+        bank_commit: bank_info.source_commit.clone(),
+        bank_source: bank_info.active_source.clone(),
+        target_valid: TARGET_VALID_ROUNDS,
+        retry_budget: DEFAULT_RETRY_BUDGET,
+        retries_used: 0,
+        current_round: 0,
+        challenges: generate_challenges(TARGET_VALID_ROUNDS, seed),
+        attempts: Vec::new(),
+        valid_sequences: Vec::new(),
+        analysis: None,
+        last_error: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        finished_at_ms: None,
+    }
+}
+
+/// 纯状态机：将一次探测结果应用到 `RunRecord`，更新重试计数、实时归因与状态转换。
+pub(crate) fn apply_probe_result(
+    run: &mut RunRecord,
+    result: ProbeResult,
+    loaded_bank: &fingerprint::LoadedBank,
+    now_ms: u64,
+) {
+    let round_idx = run
+        .current_round
+        .min(run.challenges.len().saturating_sub(1));
+    let challenge = match run.challenges.get(round_idx) {
+        Some(c) => c.clone(),
+        None => {
+            finalize_run(run, now_ms);
+            return;
+        }
+    };
+    let minimum = 80.max((challenge.expected_count as f64 * 0.55).ceil() as usize);
+    let attempt_no = run.attempts.len() + 1;
+
+    match result {
+        ProbeResult::Response {
+            request_id,
+            text,
+            response_model,
+            duration_ms,
+        } => {
+            let numbers = fingerprint::parse_numbers(&text);
+            let (excerpt, excerpt_truncated) = make_excerpt(&text, MAX_EXCERPT_BYTES);
+            if numbers.len() > MAX_STORED_NUMBERS {
+                run.retries_used += 1;
+                let msg = format!(
+                    "解析数字个数（{}）超过单次上限（{MAX_STORED_NUMBERS}）",
+                    numbers.len()
+                );
+                run.attempts.push(AttemptRecord {
+                    attempt: attempt_no,
+                    round: round_idx,
+                    challenge_id: challenge.id,
+                    expected_count: challenge.expected_count,
+                    parsed_count: numbers.len(),
+                    minimum_count: minimum,
+                    outcome: AttemptOutcome::Error,
+                    request_id: Some(request_id),
+                    response_model,
+                    excerpt: Some(excerpt),
+                    excerpt_truncated,
+                    error_message: Some(msg.clone()),
+                    duration_ms,
+                    created_at_ms: now_ms,
+                });
+                run.last_error = Some(msg);
+                handle_retry_or_pause(run, true, now_ms);
+            } else if numbers.len() >= minimum {
+                run.attempts.push(AttemptRecord {
+                    attempt: attempt_no,
+                    round: round_idx,
+                    challenge_id: challenge.id,
+                    expected_count: challenge.expected_count,
+                    parsed_count: numbers.len(),
+                    minimum_count: minimum,
+                    outcome: AttemptOutcome::Accepted,
+                    request_id: Some(request_id),
+                    response_model,
+                    excerpt: Some(excerpt),
+                    excerpt_truncated,
+                    error_message: None,
+                    duration_ms,
+                    created_at_ms: now_ms,
+                });
+                run.valid_sequences.push(numbers);
+                run.current_round = run.valid_sequences.len();
+                run.last_error = None;
+
+                // 实时归因：每获得一个有效样本即刷新归因结果。
+                if let Ok(analysis) = fingerprint::analyze_sequences_with_bank(
+                    &run.valid_sequences,
+                    &run.operating_point,
+                    loaded_bank,
+                ) {
+                    run.analysis = Some(analysis);
+                }
+
+                if run.valid_sequences.len() >= run.target_valid {
+                    run.status = RunStatus::Completed;
+                    run.finished_at_ms = Some(now_ms);
+                }
+            } else {
+                run.retries_used += 1;
+                let msg = format!(
+                    "第 {} 轮有效数字不足（{} / 最少 {} 个）",
+                    round_idx + 1,
+                    numbers.len(),
+                    minimum
+                );
+                run.attempts.push(AttemptRecord {
+                    attempt: attempt_no,
+                    round: round_idx,
+                    challenge_id: challenge.id,
+                    expected_count: challenge.expected_count,
+                    parsed_count: numbers.len(),
+                    minimum_count: minimum,
+                    outcome: AttemptOutcome::Insufficient,
+                    request_id: Some(request_id),
+                    response_model,
+                    excerpt: Some(excerpt),
+                    excerpt_truncated,
+                    error_message: Some(msg.clone()),
+                    duration_ms,
+                    created_at_ms: now_ms,
+                });
+                run.last_error = Some(msg);
+                handle_retry_or_pause(run, false, now_ms);
+            }
+        }
+        ProbeResult::Failed {
+            message,
+            duration_ms,
+        } => {
+            run.retries_used += 1;
+            run.attempts.push(AttemptRecord {
+                attempt: attempt_no,
+                round: round_idx,
+                challenge_id: challenge.id,
+                expected_count: challenge.expected_count,
+                parsed_count: 0,
+                minimum_count: minimum,
+                outcome: AttemptOutcome::Error,
+                request_id: None,
+                response_model: None,
+                excerpt: None,
+                excerpt_truncated: false,
+                error_message: Some(message.clone()),
+                duration_ms,
+                created_at_ms: now_ms,
+            });
+            run.last_error = Some(message);
+            // 请求错误时暂停，等待用户点击「继续检测」再消耗剩余重试预算。
+            handle_retry_or_pause(run, true, now_ms);
+        }
+    }
+
+    run.updated_at_ms = now_ms;
+}
+
+fn handle_retry_or_pause(run: &mut RunRecord, pause_on_failure: bool, now_ms: u64) {
+    if run.retries_used > run.retry_budget {
+        finalize_run(run, now_ms);
+    } else if pause_on_failure && run.status == RunStatus::Running {
+        run.status = RunStatus::Paused;
+    }
+}
+
+fn finalize_run(run: &mut RunRecord, now_ms: u64) {
+    if !run.valid_sequences.is_empty() {
+        run.status = RunStatus::Completed;
+    } else {
+        run.status = RunStatus::Stopped;
+    }
+    run.finished_at_ms = Some(now_ms);
+}
+
+pub(crate) fn slot_key(slot: u8) -> String {
+    format!("slot-{slot}")
+}
+
+/// 读取 `runs` 命名空间下全部 16 个槽位，按创建时间倒序排列。
+pub(crate) async fn list_runs(host: &HostClient) -> Result<Vec<RunRecord>, PluginFault> {
+    let mut runs = Vec::new();
+    for slot in 0..MAX_RUN_SLOTS {
+        let result = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(slot)).await?;
+        if let Some(record) = result.record {
+            if let Ok(run) = serde_json::from_value::<RunRecord>(record.value) {
+                runs.push(run);
+            }
+        }
+    }
+    runs.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+    Ok(runs)
+}
+
+pub(crate) async fn find_run_by_id(
+    host: &HostClient,
+    run_id: &str,
+) -> Result<Option<(RunRecord, u64)>, PluginFault> {
+    for slot in 0..MAX_RUN_SLOTS {
+        let result = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(slot)).await?;
+        if let Some(record) = result.record {
+            if let Ok(run) = serde_json::from_value::<RunRecord>(record.value) {
+                if run.id == run_id {
+                    return Ok(Some((run, record.version)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// 分配一个检测历史槽位：优先空槽位，满 16 槽位时仅替换最早的已结束记录，不覆盖未结束任务。
+pub(crate) async fn allocate_slot(host: &HostClient) -> Result<(u8, Option<u64>), RunError> {
+    let mut oldest_finished: Option<(u8, u64, u64)> = None;
+    for slot in 0..MAX_RUN_SLOTS {
+        let result = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(slot)).await?;
+        match result.record {
+            None => return Ok((slot, None)),
+            Some(record) => {
+                if let Ok(run) = serde_json::from_value::<RunRecord>(record.value) {
+                    if run.status.is_terminal() {
+                        match oldest_finished {
+                            None => oldest_finished = Some((slot, record.version, run.created_at_ms)),
+                            Some((_, _, oldest_ts)) if run.created_at_ms < oldest_ts => {
+                                oldest_finished = Some((slot, record.version, run.created_at_ms));
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    // 无法解析的损坏槽位可直接复用。
+                    return Ok((slot, Some(record.version)));
+                }
+            }
+        }
+    }
+    if let Some((slot, version, _)) = oldest_finished {
+        Ok((slot, Some(version)))
+    } else {
+        Err(RunError::Conflict(
+            "16 个历史槽位均被未结束任务占用，请先停止或删除旧任务".to_owned(),
+        ))
+    }
+}
+
+pub(crate) async fn save_run(
+    host: &HostClient,
+    run: &RunRecord,
+    expected_version: Option<u64>,
+) -> Result<u64, PluginFault> {
+    let value = serde_json::to_value(run)
+        .map_err(|_| PluginFault::new(ErrorCode::Fault, "检测记录序列化失败"))?;
+    let put = host_calls::put_state(
+        host,
+        &StatePutRequest {
+            namespace: RUNS_NAMESPACE.to_owned(),
+            key: slot_key(run.slot),
+            value,
+            expected_version,
+        },
+    )
+    .await?;
+    Ok(put.version)
+}
+
+/// 创建新检测并落盘到 `runs` 命名空间。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_run(
+    host: &HostClient,
+    account_id: String,
+    account_label: String,
+    client_key_id: String,
+    client_key_name: String,
+    model_id: String,
+    operating_point: &str,
+) -> Result<RunRecord, RunError> {
+    let active_bank = bank::active_bank(host).await;
+    let (slot, expected_version) = allocate_slot(host).await?;
+    let run = new_run_record(
+        slot,
+        account_id,
+        account_label,
+        client_key_id,
+        client_key_name,
+        model_id,
+        operating_point,
+        &active_bank.info,
+        current_time_ms(),
+    );
+    save_run(host, &run, expected_version).await?;
+    Ok(run)
+}
+
+/// 执行单步探测：仅在 `status == Running` 时通过 `host.model.execute_stream` 发送当前轮挑战，
+/// 解析数字、实时归因并 CAS 写回（并发暂停/停止时不丢弃本次结果且保留用户的新状态）。
+pub(crate) async fn step_run(host: &HostClient, run_id: &str) -> Result<RunRecord, RunError> {
+    let (run, version) = find_run_by_id(host, run_id)
+        .await?
+        .ok_or_else(|| RunError::NotFound("未找到对应的检测记录".to_owned()))?;
+
+    if run.status != RunStatus::Running {
+        return Ok(run);
+    }
+    if run.valid_sequences.len() >= run.target_valid || run.retries_used > run.retry_budget {
+        let mut finished = run;
+        finalize_run(&mut finished, current_time_ms());
+        finished.updated_at_ms = current_time_ms();
+        save_run(host, &finished, Some(version)).await?;
+        return Ok(finished);
+    }
+
+    let round_idx = run
+        .current_round
+        .min(run.challenges.len().saturating_sub(1));
+    let challenge = run
+        .challenges
+        .get(round_idx)
+        .ok_or_else(|| RunError::Invalid("检测挑战列表缺失".to_owned()))?
+        .clone();
+
+    let body = serde_json::to_vec(&json!({
+        "model": run.model_id,
+        "input": challenge.prompt,
+        "stream": true,
+    }))
+    .map_err(|_| PluginFault::new(ErrorCode::Fault, "模型请求体编码失败"))?;
+
+    let request = ModelExecuteRequest {
+        client_key_id: Some(run.client_key_id.clone()),
+        model: run.model_id.clone(),
+        protocol: "openai".to_owned(),
+        operation: ModelOperation::Generate,
+        provider: Some("openai".to_owned()),
+        account_id: Some(run.account_id.clone()),
+        previous_response_id: None,
+    };
+
+    let started = Instant::now();
+    let probe_result = match host_calls::execute_model_stream(host, &request, body).await {
+        Ok(output) => ProbeResult::Response {
+            request_id: output.request_id,
+            text: output.text,
+            response_model: output.response_model,
+            duration_ms: started.elapsed().as_millis() as u64,
+        },
+        Err(fault) => ProbeResult::Failed {
+            message: format!("模型调用失败（{:?}）", fault.code),
+            duration_ms: started.elapsed().as_millis() as u64,
+        },
+    };
+
+    let active_bank = bank::active_bank(host).await;
+    let now = current_time_ms();
+
+    // 重新读取当前槽位以感知并发暂停/停止，并最多重试 1 次 CAS。
+    for _ in 0..2 {
+        let latest = host_calls::get_state(host, RUNS_NAMESPACE, &slot_key(run.slot)).await?;
+        let Some(record) = latest.record else {
+            return Err(RunError::NotFound("检测记录已被删除".to_owned()));
+        };
+        let mut latest_run: RunRecord = serde_json::from_value(record.value)
+            .map_err(|_| PluginFault::new(ErrorCode::Fault, "检测记录解码失败"))?;
+        if latest_run.id != run.id {
+            return Err(RunError::Conflict("检测槽位已被新任务复用".to_owned()));
+        }
+        let external_status = latest_run.status;
+        apply_probe_result(&mut latest_run, probe_result.clone(), active_bank.loaded(), now);
+        // 若探测期间用户点了暂停或停止，且尚未自然完成，则尊重用户的暂停/停止状态。
+        if matches!(external_status, RunStatus::Paused | RunStatus::Stopped)
+            && !latest_run.status.is_terminal()
+        {
+            latest_run.status = external_status;
+            if external_status == RunStatus::Stopped {
+                latest_run.finished_at_ms = Some(now);
+            }
+        }
+        match save_run(host, &latest_run, Some(record.version)).await {
+            Ok(_) => return Ok(latest_run),
+            Err(err) if err.code == ErrorCode::Conflict => continue,
+            Err(err) => return Err(RunError::Host(err)),
+        }
+    }
+    Err(RunError::Conflict("检测记录并发更新冲突，请刷新后重试".to_owned()))
+}
+
+pub(crate) async fn pause_run(host: &HostClient, run_id: &str) -> Result<RunRecord, RunError> {
+    transition_status(host, run_id, |run, now| {
+        if run.status == RunStatus::Running || run.status == RunStatus::Ready {
+            run.status = RunStatus::Paused;
+            run.updated_at_ms = now;
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn resume_run(host: &HostClient, run_id: &str) -> Result<RunRecord, RunError> {
+    transition_status(host, run_id, |run, now| {
+        if run.status.is_terminal() {
+            return Err(RunError::Invalid("已结束的检测无法续测".to_owned()));
+        }
+        if run.valid_sequences.len() >= run.target_valid || run.retries_used > run.retry_budget {
+            finalize_run(run, now);
+            run.updated_at_ms = now;
+            return Ok(());
+        }
+        run.status = RunStatus::Running;
+        run.last_error = None;
+        run.updated_at_ms = now;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn stop_run(host: &HostClient, run_id: &str) -> Result<RunRecord, RunError> {
+    transition_status(host, run_id, |run, now| {
+        if !run.status.is_terminal() {
+            run.status = RunStatus::Stopped;
+            run.finished_at_ms = Some(now);
+            run.updated_at_ms = now;
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn delete_run(host: &HostClient, run_id: &str) -> Result<bool, RunError> {
+    let Some((run, version)) = find_run_by_id(host, run_id).await? else {
+        return Ok(false);
+    };
+    let deleted = host_calls::delete_state(
+        host,
+        &StateDeleteRequest {
+            namespace: RUNS_NAMESPACE.to_owned(),
+            key: slot_key(run.slot),
+            expected_version: version,
+        },
+    )
+    .await?;
+    Ok(deleted.deleted)
+}
+
+async fn transition_status(
+    host: &HostClient,
+    run_id: &str,
+    mutate: impl Fn(&mut RunRecord, u64) -> Result<(), RunError>,
+) -> Result<RunRecord, RunError> {
+    let (mut run, version) = find_run_by_id(host, run_id)
+        .await?
+        .ok_or_else(|| RunError::NotFound("未找到对应的检测记录".to_owned()))?;
+    mutate(&mut run, current_time_ms())?;
+    save_run(host, &run, Some(version)).await?;
+    Ok(run)
+}
+
+fn make_excerpt(text: &str, max_bytes: usize) -> (String, bool) {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return (trimmed.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    (trimmed[..end].to_owned(), true)
+}
+
+fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn pick_distinct<'a>(rng: &mut SplitMix64, values: &[&'a str], count: usize) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let mut batch = values.to_vec();
+        rng.shuffle(&mut batch);
+        let take = (count - out.len()).min(batch.len());
+        out.extend_from_slice(&batch[..take]);
+    }
+    out
+}
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = (self.next_u64() as usize) % (i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_number_text(count: usize, offset: usize) -> String {
+        (0..count)
+            .map(|i| (((i * 13 + offset * 29 + 5) % 355) + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    #[test]
+    fn generate_three_distinct_challenges() {
+        let challenges = generate_challenges(3, 12345);
+        assert_eq!(challenges.len(), 3);
+        assert_ne!(challenges[0].expected_count, challenges[1].expected_count);
+        assert_ne!(challenges[1].expected_count, challenges[2].expected_count);
+        for c in &challenges {
+            assert!((308..=342).contains(&c.expected_count));
+            assert!(!c.prompt.is_empty());
+        }
+    }
+
+    #[test]
+    fn three_round_success_and_realtime_attribution() {
+        let bank_info = bank::embedded_info();
+        let loaded = fingerprint::embedded_loaded_bank();
+        let mut run = new_run_record(
+            0,
+            "acc-1".to_owned(),
+            "user@example.com".to_owned(),
+            "key-1".to_owned(),
+            "Default Key".to_owned(),
+            "gpt-5.4".to_owned(),
+            "default",
+            &bank_info,
+            1_000,
+        );
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.challenges.len(), 3);
+
+        for round in 0..3 {
+            let text = synthetic_number_text(320, round);
+            apply_probe_result(
+                &mut run,
+                ProbeResult::Response {
+                    request_id: format!("req-{round}"),
+                    text,
+                    response_model: Some("gpt-5.4".to_owned()),
+                    duration_ms: 500,
+                },
+                loaded,
+                2_000 + round as u64 * 1_000,
+            );
+            assert_eq!(run.valid_sequences.len(), round + 1);
+            assert!(run.analysis.is_some(), "每轮有效样本后都应产生实时归因");
+            if round < 2 {
+                assert_eq!(run.status, RunStatus::Running);
+            } else {
+                assert_eq!(run.status, RunStatus::Completed);
+                assert!(run.finished_at_ms.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn retry_budget_pauses_on_error_and_stops_when_exhausted() {
+        let bank_info = bank::embedded_info();
+        let loaded = fingerprint::embedded_loaded_bank();
+        let mut run = new_run_record(
+            1,
+            "acc-1".to_owned(),
+            "Demo".to_owned(),
+            "key-1".to_owned(),
+            "Key".to_owned(),
+            "gpt-5.4".to_owned(),
+            "default",
+            &bank_info,
+            1_000,
+        );
+
+        // 第 1 次错误：消耗 1 次重试并暂停，等待人工续测
+        apply_probe_result(
+            &mut run,
+            ProbeResult::Failed {
+                message: "dummy network error 1".to_owned(),
+                duration_ms: 100,
+            },
+            loaded,
+            1_100,
+        );
+        assert_eq!(run.status, RunStatus::Paused);
+        assert_eq!(run.retries_used, 1);
+
+        // 人工续测后再错 1 次（已用 2/2 重试）
+        run.status = RunStatus::Running;
+        apply_probe_result(
+            &mut run,
+            ProbeResult::Failed {
+                message: "dummy network error 2".to_owned(),
+                duration_ms: 100,
+            },
+            loaded,
+            1_200,
+        );
+        assert_eq!(run.status, RunStatus::Paused);
+        assert_eq!(run.retries_used, 2);
+
+        // 第 3 次错误超出重试预算（retries_used = 3 > 2），0 有效样本 -> Stopped
+        run.status = RunStatus::Running;
+        apply_probe_result(
+            &mut run,
+            ProbeResult::Failed {
+                message: "dummy network error 3".to_owned(),
+                duration_ms: 100,
+            },
+            loaded,
+            1_300,
+        );
+        assert_eq!(run.status, RunStatus::Stopped);
+        assert!(run.finished_at_ms.is_some());
+    }
+
+    #[test]
+    fn insufficient_response_consumes_retry_and_keeps_round() {
+        let bank_info = bank::embedded_info();
+        let loaded = fingerprint::embedded_loaded_bank();
+        let mut run = new_run_record(
+            2,
+            "acc-1".to_owned(),
+            "Demo".to_owned(),
+            "key-1".to_owned(),
+            "Key".to_owned(),
+            "gpt-5.4".to_owned(),
+            "strict",
+            &bank_info,
+            1_000,
+        );
+
+        apply_probe_result(
+            &mut run,
+            ProbeResult::Response {
+                request_id: "req-short".to_owned(),
+                text: "1, 2, 3, 4, 5".to_owned(),
+                response_model: None,
+                duration_ms: 200,
+            },
+            loaded,
+            1_500,
+        );
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.current_round, 0);
+        assert_eq!(run.retries_used, 1);
+        assert_eq!(run.attempts[0].outcome, AttemptOutcome::Insufficient);
+    }
+}

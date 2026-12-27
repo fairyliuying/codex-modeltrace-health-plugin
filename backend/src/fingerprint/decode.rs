@@ -64,22 +64,45 @@ fn unpack_i32(b64: &str) -> Vec<i64> {
         .collect()
 }
 
-/// unpack_mat_i16：行缩放量化矩阵（bits=8 时为 i8，否则 i16），
-/// 还原为 q * scales[row] 的 f64 矩阵。
-pub(crate) fn unpack_mat(obj: &Value) -> Vec<Vec<f64>> {
-    let shape = obj["shape"].as_array().expect("量化矩阵缺 shape");
-    let rows = shape[0].as_u64().unwrap_or(0) as usize;
-    let cols = shape[1].as_u64().unwrap_or(0) as usize;
+/// 安全解码行缩放量化矩阵（bits=8 时为 i8，否则 i16），
+/// 供 v6_portable 兼容门禁与常规解码共用，不因畸形数据 panic。
+pub(crate) fn try_unpack_mat(obj: &Value, label: &str) -> Result<Vec<Vec<f64>>, String> {
+    let shape = obj
+        .get("shape")
+        .and_then(Value::as_array)
+        .filter(|s| s.len() == 2)
+        .ok_or_else(|| format!("v6_portable 量化矩阵 {label} 缺少有效 shape"))?;
+    let rows = shape[0].as_u64().ok_or_else(|| format!("{label} rows 无效"))? as usize;
+    let cols = shape[1].as_u64().ok_or_else(|| format!("{label} cols 无效"))? as usize;
     if rows == 0 || cols == 0 {
-        return vec![Vec::new(); rows];
+        return Ok(vec![Vec::new(); rows]);
     }
-    let scales_raw = base64_decode(obj["scales"].as_str().unwrap_or_default());
+    let scales_raw = base64_decode(
+        obj.get("scales")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("v6_portable 量化矩阵 {label} 缺少 scales"))?,
+    );
     let scales: Vec<f64> = scales_raw
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
         .collect();
-    let raw = base64_decode(obj["data"].as_str().unwrap_or_default());
+    if scales.len() < rows {
+        return Err(format!("v6_portable 量化矩阵 {label} scales 长度不足"));
+    }
+    let raw = base64_decode(
+        obj.get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("v6_portable 量化矩阵 {label} 缺少 data"))?,
+    );
     let bits = obj.get("bits").and_then(Value::as_u64).unwrap_or(16);
+    let elem_bytes = if bits == 8 { 1 } else { 2 };
+    let needed = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or_else(|| format!("v6_portable 量化矩阵 {label} 尺寸溢出"))?;
+    if raw.len() < needed {
+        return Err(format!("v6_portable 量化矩阵 {label} data 长度不足"));
+    }
     let mut out = vec![vec![0.0; cols]; rows];
     if bits == 8 {
         for r in 0..rows {
@@ -95,7 +118,14 @@ pub(crate) fn unpack_mat(obj: &Value) -> Vec<Vec<f64>> {
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// unpack_mat_i16：行缩放量化矩阵（bits=8 时为 i8，否则 i16），
+/// 还原为 q * scales[row] 的 f64 矩阵。
+#[allow(dead_code)]
+pub(crate) fn unpack_mat(obj: &Value) -> Vec<Vec<f64>> {
+    try_unpack_mat(obj, "mat").expect("量化矩阵应有效")
 }
 
 fn reshape(flat: Vec<f64>, rows: usize, cols: usize) -> Vec<Vec<f64>> {
@@ -278,10 +308,28 @@ fn w_map_of(pm: &Value) -> HashMap<u32, f64> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn decode_portable_bank(portable: &Value) -> DecodedBank {
-    let m = portable["M"].as_u64().unwrap_or(0) as usize;
+    try_decode_portable_bank(portable).expect("内置 v6_portable 指纹库应可解码")
+}
+
+/// 安全解码 v6_portable 张量库，用于热更新兼容门禁（不 panic）。
+pub(crate) fn try_decode_portable_bank(portable: &Value) -> Result<DecodedBank, String> {
+    if !portable.is_object() {
+        return Err("指纹库缺少 v6_portable 对象，与当前插件算法版本不兼容".to_owned());
+    }
+    let m = portable
+        .get("M")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    if m < 2 {
+        return Err("v6_portable 候选模型数 M 无效（至少需要 2 个模型）".to_owned());
+    }
     let ar_b0 = unpack_f64(&portable["ar_b0"]);
     let ar_a0 = unpack_f64(&portable["ar_a0"]);
+    if ar_b0.len() != 355 || ar_a0.len() < 11 {
+        return Err("v6_portable 马尔可夫参数维度与 v6 不兼容".to_owned());
+    }
     let t = tables();
     let ar_m_base: Vec<Vec<f64>> = (0..355)
         .map(|u| {
@@ -315,93 +363,121 @@ pub(crate) fn decode_portable_bank(portable: &Value) -> DecodedBank {
         })
         .unwrap_or_default();
 
-    let pvs = portable["pvs"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|pv| {
-                    let q_shared = pv.get("Q").is_some();
-                    let q = if q_shared {
-                        unpack_mat(&pv["Q"])
-                    } else {
-                        Vec::new()
-                    };
-                    PvView {
-                        mu0: unpack_f64(&pv["mu0"]),
-                        sc: unpack_f64(&pv["sc"]),
-                        u_cot: unpack_f64(&pv["u_cot"]),
-                        damp_c: f64_field(pv, "damp_c"),
-                        w1: unpack_mat(&pv["W1"]),
-                        q1: if q_shared {
-                            q.clone()
-                        } else {
-                            unpack_mat(&pv["Q1"])
-                        },
-                        b1: unpack_f64(&pv["b1"]),
-                        r1: f64_field(pv, "r1"),
-                        w3: unpack_mat(&pv["W3"]),
-                        q3: if q_shared { q } else { unpack_mat(&pv["Q3"]) },
-                        q_shared,
-                        b3: unpack_f64(&pv["b3"]),
-                        r3: f64_field(pv, "r3"),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pvs_arr = portable
+        .get("pvs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "v6_portable 缺少 pvs 视角数组".to_owned())?;
+    let mut pvs = Vec::with_capacity(pvs_arr.len());
+    for (idx, pv) in pvs_arr.iter().enumerate() {
+        let q_shared = pv.get("Q").is_some();
+        let q = if q_shared {
+            try_unpack_mat(&pv["Q"], &format!("pvs[{idx}].Q"))?
+        } else {
+            Vec::new()
+        };
+        let q1 = if q_shared {
+            q.clone()
+        } else {
+            try_unpack_mat(&pv["Q1"], &format!("pvs[{idx}].Q1"))?
+        };
+        let q3 = if q_shared {
+            q
+        } else {
+            try_unpack_mat(&pv["Q3"], &format!("pvs[{idx}].Q3"))?
+        };
+        pvs.push(PvView {
+            mu0: unpack_f64(&pv["mu0"]),
+            sc: unpack_f64(&pv["sc"]),
+            u_cot: unpack_f64(&pv["u_cot"]),
+            damp_c: f64_field(pv, "damp_c"),
+            w1: try_unpack_mat(&pv["W1"], &format!("pvs[{idx}].W1"))?,
+            q1,
+            b1: unpack_f64(&pv["b1"]),
+            r1: f64_field(pv, "r1"),
+            w3: try_unpack_mat(&pv["W3"], &format!("pvs[{idx}].W3"))?,
+            q3,
+            q_shared,
+            b3: unpack_f64(&pv["b3"]),
+            r3: f64_field(pv, "r3"),
+        });
+    }
+    if pvs.is_empty() {
+        return Err("v6_portable pvs 为空".to_owned());
+    }
 
-    let vmfs = portable["vmfs"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|vm| {
-                    let r = vm["r"].as_u64().unwrap_or(0) as usize;
-                    let est = &vm["open_est"];
-                    VmfChannel {
-                        r,
-                        spline: splines.get(&r).cloned().unwrap_or(Spline {
-                            x_max: 1.0,
-                            y: vec![0.0, 0.0],
-                            dy: vec![0.0, 0.0],
-                        }),
-                        mu0: unpack_f64(&vm["mu0"]),
-                        sc: unpack_f64(&vm["sc"]),
-                        p_proj: unpack_mat(&vm["P_proj"]),
-                        offset_sub: unpack_f64(&vm["offset_sub"]),
-                        m_unit_base: reshape(unpack_f64(&vm["M_unit_base"]), m, r),
-                        kappa_c: unpack_f64(&vm["kappa_c"]),
-                        rho_c: unpack_f64(&vm["rho_c"]),
-                        rho_sib: unpack_f64(&vm["rho_sib"]),
-                        eff_n: unpack_f64(&vm["eff_n"]),
-                        open_est: OpenEst {
-                            kap1: unpack_f64(&est["kap1"]),
-                            ln1: unpack_f64(&est["ln1"]),
-                            kap3: unpack_f64(&est["kap3"]),
-                            ln3: unpack_f64(&est["ln3"]),
-                            kh1: unpack_f64(&est["kh1"]),
-                            lnh1: unpack_f64(&est["lnh1"]),
-                            kh3: unpack_f64(&est["kh3"]),
-                            lnh3: unpack_f64(&est["lnh3"]),
-                        },
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let vmfs_arr = portable
+        .get("vmfs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "v6_portable 缺少 vmfs 通道数组".to_owned())?;
+    let mut vmfs = Vec::with_capacity(vmfs_arr.len());
+    for (idx, vm) in vmfs_arr.iter().enumerate() {
+        let r = vm.get("r").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if r == 0 {
+            return Err(format!("v6_portable vmfs[{idx}] 缺少有效维度 r"));
+        }
+        let est = &vm["open_est"];
+        let spline = splines.get(&r).cloned().unwrap_or(Spline {
+            x_max: 1.0,
+            y: vec![0.0, 0.0],
+            dy: vec![0.0, 0.0],
+        });
+        if spline.y.len() < 2 || spline.dy.len() < spline.y.len() {
+            return Err(format!("v6_portable vmfs[{idx}] 样条参数无效"));
+        }
+        let m_unit_base = reshape(unpack_f64(&vm["M_unit_base"]), m, r);
+        if m_unit_base.len() != m {
+            return Err(format!("v6_portable vmfs[{idx}].M_unit_base 维度不足"));
+        }
+        vmfs.push(VmfChannel {
+            r,
+            spline,
+            mu0: unpack_f64(&vm["mu0"]),
+            sc: unpack_f64(&vm["sc"]),
+            p_proj: try_unpack_mat(&vm["P_proj"], &format!("vmfs[{idx}].P_proj"))?,
+            offset_sub: unpack_f64(&vm["offset_sub"]),
+            m_unit_base,
+            kappa_c: unpack_f64(&vm["kappa_c"]),
+            rho_c: unpack_f64(&vm["rho_c"]),
+            rho_sib: unpack_f64(&vm["rho_sib"]),
+            eff_n: unpack_f64(&vm["eff_n"]),
+            open_est: OpenEst {
+                kap1: unpack_f64(&est["kap1"]),
+                ln1: unpack_f64(&est["ln1"]),
+                kap3: unpack_f64(&est["kap3"]),
+                ln3: unpack_f64(&est["ln3"]),
+                kh1: unpack_f64(&est["kh1"]),
+                lnh1: unpack_f64(&est["lnh1"]),
+                kh3: unpack_f64(&est["kh3"]),
+                lnh3: unpack_f64(&est["lnh3"]),
+            },
+        });
+    }
+    if vmfs.is_empty() {
+        return Err("v6_portable vmfs 为空".to_owned());
+    }
 
-    let kr = &portable["kr_mm"];
-    let n_lm = kr["n_lm"].as_u64().unwrap_or(0) as usize;
+    let kr = portable
+        .get("kr_mm")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "v6_portable 缺少 kr_mm 对象".to_owned())?;
+    let n_lm = kr.get("n_lm").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if n_lm == 0 {
+        return Err("v6_portable kr_mm.n_lm 无效".to_owned());
+    }
     let kr_dec = Krr {
         mu: unpack_f64(&kr["mu"]),
         sd: unpack_f64(&kr["sd"]),
-        p_krr: unpack_mat(&kr["P_krr"]),
-        z_lm: unpack_mat(&kr["Z_lm"]),
+        p_krr: try_unpack_mat(&kr["P_krr"], "kr_mm.P_krr")?,
+        z_lm: try_unpack_mat(&kr["Z_lm"], "kr_mm.Z_lm")?,
         bw: f64_field(kr, "bw"),
         alpha_rbf: reshape(unpack_f64(&kr["alpha_rbf"]), n_lm, m),
         alpha_lap: reshape(unpack_f64(&kr["alpha_lap"]), n_lm, m),
-        h_rbf: unpack_mat(&kr["H_rbf"]),
-        h_lap: unpack_mat(&kr["H_lap"]),
+        h_rbf: try_unpack_mat(&kr["H_rbf"], "kr_mm.H_rbf")?,
+        h_lap: try_unpack_mat(&kr["H_lap"], "kr_mm.H_lap")?,
     };
+    if kr_dec.alpha_rbf.len() != n_lm || kr_dec.alpha_lap.len() != n_lm {
+        return Err("v6_portable kr_mm 权重矩阵维度不足".to_owned());
+    }
 
     let ref_v = &portable["ref_et"];
     let ref_et = RefEt {
@@ -488,37 +564,54 @@ pub(crate) fn decode_portable_bank(portable: &Value) -> DecodedBank {
         })
         .unwrap_or_default();
 
+    let present_sources: Vec<String> = portable
+        .get("present_sources")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if present_sources.len() != m {
+        return Err("v6_portable present_sources 长度与 M 不一致".to_owned());
+    }
+    let rv_coefs = reshape(unpack_f64(&portable["rv_coefs"]), m, 355);
+    if rv_coefs.len() != m {
+        return Err("v6_portable rv_coefs 维度与 M×355 不一致".to_owned());
+    }
+    let hazard = unpack_f64(&portable["hazard"]);
+    let rv_shared = unpack_f64(&portable["rv_shared"]);
+    let theta_1 = unpack_f64(&portable["theta_1"]);
+    let theta_3 = unpack_f64(&portable["theta_3"]);
+    if hazard.is_empty() || rv_shared.len() != 355 || theta_1.is_empty() || theta_3.is_empty() {
+        return Err("v6_portable 关键参数数组缺失或维度不匹配".to_owned());
+    }
     let tau_1 = f64_field(portable, "tau_1");
     let tau_3 = f64_field(portable, "tau_3");
-    DecodedBank {
+
+    Ok(DecodedBank {
         m,
-        present_sources: portable["present_sources"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        hazard: unpack_f64(&portable["hazard"]),
+        present_sources,
+        hazard,
         ar_b0,
         ar_a0,
         ar_m_base,
-        rv_coefs: reshape(unpack_f64(&portable["rv_coefs"]), m, 355),
-        rv_shared: unpack_f64(&portable["rv_shared"]),
+        rv_coefs,
+        rv_shared,
         pvs,
         vmfs,
         kr: kr_dec,
         ref_et,
         sb4_scalers,
         sb4_pairs,
-        theta_1: unpack_f64(&portable["theta_1"]),
-        theta_3: unpack_f64(&portable["theta_3"]),
+        theta_1,
+        theta_3,
         tau_1,
         tau_2: portable
             .get("tau_2")
             .and_then(Value::as_f64)
             .unwrap_or(0.5 * (tau_1 + tau_3)),
         tau_3,
-    }
+    })
 }

@@ -1,9 +1,7 @@
-//! 管理页面后端：快照、模型列表、指纹库信息与手动检查更新。
-//!
-//! 检测执行（发题与归因）在算法移植完成后接入 `api/runs/*` 路由；
-//! 骨架阶段明确返回未实现，不给出伪造结果。
+//! 管理页面后端：快照、模型列表、检测执行（3 轮发题 / 暂停 / 续测 / 停止 / 历史），
+//! 以及指纹库检查更新、热更新（分片持久化 + v6_portable 兼容门禁）与回滚。
 
-use crate::{bank, host_calls};
+use crate::{bank, host_calls, runner};
 use gateway_plugin_sdk::{
     call::{
         host::StatePutRequest,
@@ -19,8 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const JSON_CONTENT_TYPE: &str = "application/json";
-const BANK_STATE_NAMESPACE: &str = "bank";
-const BANK_STATE_KEY: &str = "update-check";
 
 type ApiResult = Result<TypedReply<ManagementResponse>, ApiError>;
 
@@ -44,7 +40,14 @@ pub(crate) fn registration() -> ManagementRegistration {
             get("api/bank"),
             post("api/bank/check-update"),
             post("api/bank/update"),
+            post("api/bank/rollback"),
+            get("api/runs"),
             post("api/runs/start"),
+            post("api/runs/step"),
+            post("api/runs/pause"),
+            post("api/runs/resume"),
+            post("api/runs/stop"),
+            post("api/runs/delete"),
         ],
         resources: ["web/index.html", "web/app.js", "web/app.css"]
             .into_iter()
@@ -79,19 +82,19 @@ async fn route(call: TypedCall<ManagementRequest>) -> ApiResult {
         ("POST", "api/models") => list_models(call).await,
         ("GET", "api/bank") => {
             require_empty_body(&call)?;
-            json_reply(&bank::embedded_info())
+            let active = bank::active_bank(&call.host).await;
+            json_reply(&active.info)
         }
         ("POST", "api/bank/check-update") => check_bank_update(call).await,
-        ("POST", "api/bank/update") => Err(ApiError::new(
-            501,
-            "not_implemented",
-            "指纹库下载替换尚未实现；当前请随插件升级更新指纹库",
-        )),
-        ("POST", "api/runs/start") => Err(ApiError::new(
-            501,
-            "not_implemented",
-            "检测执行尚未实现（骨架阶段）",
-        )),
+        ("POST", "api/bank/update") => update_bank(call).await,
+        ("POST", "api/bank/rollback") => rollback_bank(call).await,
+        ("GET", "api/runs") => list_runs(call).await,
+        ("POST", "api/runs/start") => start_run(call).await,
+        ("POST", "api/runs/step") => step_run(call).await,
+        ("POST", "api/runs/pause") => pause_run(call).await,
+        ("POST", "api/runs/resume") => resume_run(call).await,
+        ("POST", "api/runs/stop") => stop_run(call).await,
+        ("POST", "api/runs/delete") => delete_run(call).await,
         _ => Err(ApiError::new(404, "not_found", "未找到插件管理接口")),
     }
 }
@@ -102,6 +105,8 @@ struct SnapshotResponse {
     accounts: Vec<AccountSummary>,
     keys: Vec<KeySummary>,
     bank: bank::BankInfo,
+    last_update_check: Option<bank::BankCheckState>,
+    runs: Vec<runner::RunRecord>,
 }
 
 #[derive(Serialize)]
@@ -126,6 +131,9 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
     require_empty_body(&call)?;
     let accounts = host_calls::list_accounts(&call.host).await?;
     let keys = host_calls::list_keys(&call.host).await?;
+    let active = bank::active_bank(&call.host).await;
+    let last_update_check = bank::read_last_check(&call.host).await;
+    let runs = runner::list_runs(&call.host).await?;
     json_reply(&SnapshotResponse {
         accounts: accounts
             .accounts
@@ -147,7 +155,9 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
                 enabled: key.enabled,
             })
             .collect(),
-        bank: bank::embedded_info(),
+        bank: active.info.clone(),
+        last_update_check,
+        runs,
     })
 }
 
@@ -170,6 +180,8 @@ async fn list_models(call: TypedCall<ManagementRequest>) -> ApiResult {
 #[serde(rename_all = "camelCase")]
 struct BankUpdateCheck {
     current_commit: String,
+    embedded_commit: String,
+    active_source: String,
     latest_commit: String,
     latest_date: Option<String>,
     latest_message: Option<String>,
@@ -177,16 +189,15 @@ struct BankUpdateCheck {
     compare_url: String,
 }
 
-/// 用户点击后才检查：比较内置指纹库来源提交与上游该文件的最新提交。
-async fn check_bank_update(call: TypedCall<ManagementRequest>) -> ApiResult {
-    require_empty_json(&call)?;
-    let info = bank::embedded_info();
+async fn fetch_latest_upstream_commit(
+    host: &gateway_plugin_sdk::client::HostClient,
+) -> Result<(String, Option<String>, Option<String>), ApiError> {
     let url = format!(
         "https://api.github.com/repos/{}/commits?path={}&per_page=1",
         bank::UPSTREAM_REPOSITORY,
         bank::UPSTREAM_BANK_PATH
     );
-    let (status, value) = host_calls::http_get_json(&call.host, &url).await?;
+    let (status, value) = host_calls::http_get_json(host, &url).await?;
     if !(200..300).contains(&status) {
         return Err(ApiError::new(
             502,
@@ -211,9 +222,19 @@ async fn check_bank_update(call: TypedCall<ManagementRequest>) -> ApiResult {
         .pointer("/commit/message")
         .and_then(|message| message.as_str())
         .map(|message| message.lines().next().unwrap_or_default().to_owned());
+    Ok((latest_commit, latest_date, latest_message))
+}
 
-    // 记录本次检查结果，便于页面重开时展示上次检查时间。
-    let existing = host_calls::get_state(&call.host, BANK_STATE_NAMESPACE, BANK_STATE_KEY).await?;
+/// 用户点击后才检查：比较当前生效指纹库来源提交与上游该文件的最新提交。
+async fn check_bank_update(call: TypedCall<ManagementRequest>) -> ApiResult {
+    require_empty_json(&call)?;
+    let active = bank::active_bank(&call.host).await;
+    let info = &active.info;
+    let (latest_commit, latest_date, latest_message) =
+        fetch_latest_upstream_commit(&call.host).await?;
+
+    let existing =
+        host_calls::get_state(&call.host, bank::BANK_STATE_NAMESPACE, bank::BANK_CHECK_KEY).await?;
     let checked_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -221,8 +242,8 @@ async fn check_bank_update(call: TypedCall<ManagementRequest>) -> ApiResult {
     let _ = host_calls::put_state(
         &call.host,
         &StatePutRequest {
-            namespace: BANK_STATE_NAMESPACE.to_owned(),
-            key: BANK_STATE_KEY.to_owned(),
+            namespace: bank::BANK_STATE_NAMESPACE.to_owned(),
+            key: bank::BANK_CHECK_KEY.to_owned(),
             value: json!({
                 "sourceCommit": info.source_commit,
                 "checkedAtMs": checked_at_ms,
@@ -241,11 +262,200 @@ async fn check_bank_update(call: TypedCall<ManagementRequest>) -> ApiResult {
             info.source_commit,
             latest_commit
         ),
-        current_commit: info.source_commit,
+        current_commit: info.source_commit.clone(),
+        embedded_commit: info.embedded_commit.clone(),
+        active_source: info.active_source.clone(),
         latest_commit,
         latest_date,
         latest_message,
     })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateBankRequest {
+    commit: Option<String>,
+}
+
+/// 下载指定（或最新）上游指纹库，通过 v6_portable 兼容门禁后分片持久化至 host.state。
+async fn update_bank(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: UpdateBankRequest = decode_json(&call)?;
+    let target_commit = match req.commit {
+        Some(commit) => {
+            if !bank::is_valid_commit_sha(&commit) {
+                return Err(ApiError::invalid("commit 须为 7–40 位小写十六进制提交哈希"));
+            }
+            commit
+        }
+        None => fetch_latest_upstream_commit(&call.host).await?.0,
+    };
+
+    let raw_url = format!(
+        "https://raw.githubusercontent.com/{}/{}/{}",
+        bank::UPSTREAM_REPOSITORY,
+        target_commit,
+        bank::UPSTREAM_BANK_PATH
+    );
+    let (status, bytes) = host_calls::http_get_bytes(
+        &call.host,
+        &raw_url,
+        "application/json",
+        bank::MAX_BANK_DOWNLOAD_BYTES,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(ApiError::new(
+            502,
+            "bank_download_failed",
+            format!("下载指纹库失败：GitHub Raw 返回 HTTP {status}"),
+        ));
+    }
+
+    let updated = bank::install_override(&call.host, target_commit, &bytes)
+        .await
+        .map_err(|err| match err {
+            bank::BankUpdateError::Incompatible(msg) => {
+                ApiError::new(422, "incompatible_bank", format!("指纹库兼容门禁未通过：{msg}"))
+            }
+            bank::BankUpdateError::TooLarge(msg) => ApiError::new(413, "bank_too_large", msg),
+            bank::BankUpdateError::Host(fault) => ApiError::from(fault),
+        })?;
+    json_reply(&updated)
+}
+
+/// 删除热更新覆盖分片，回滚到内置指纹库。
+async fn rollback_bank(call: TypedCall<ManagementRequest>) -> ApiResult {
+    require_empty_json(&call)?;
+    let restored = bank::rollback_to_embedded(&call.host).await?;
+    json_reply(&restored)
+}
+
+async fn list_runs(call: TypedCall<ManagementRequest>) -> ApiResult {
+    require_empty_body(&call)?;
+    let runs = runner::list_runs(&call.host).await?;
+    json_reply(&json!({ "runs": runs }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartRunRequest {
+    account_id: String,
+    client_key_id: String,
+    model_id: String,
+    operating_point: Option<String>,
+}
+
+async fn start_run(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: StartRunRequest = decode_json(&call)?;
+    if req.account_id.is_empty()
+        || req.account_id.len() > 256
+        || req.client_key_id.is_empty()
+        || req.client_key_id.len() > 256
+        || req.model_id.is_empty()
+        || req.model_id.len() > 256
+    {
+        return Err(ApiError::invalid("账号、Key 或模型参数无效"));
+    }
+
+    let accounts = host_calls::list_accounts(&call.host).await?;
+    let account = accounts
+        .accounts
+        .into_iter()
+        .find(|a| a.account_id == req.account_id)
+        .ok_or_else(|| ApiError::invalid("所选账号不存在"))?;
+    if !account.enabled {
+        return Err(ApiError::invalid("所选账号已停用"));
+    }
+    let account_label = account
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .unwrap_or(&account.name)
+        .to_owned();
+
+    let keys = host_calls::list_keys(&call.host).await?;
+    let key = keys
+        .keys
+        .into_iter()
+        .find(|k| k.id == req.client_key_id)
+        .ok_or_else(|| ApiError::invalid("所选 Key 不存在"))?;
+    if !key.enabled {
+        return Err(ApiError::invalid("所选 Key 已停用"));
+    }
+
+    let operating_point = runner::normalize_operating_point(req.operating_point.as_deref());
+    let run = runner::start_run(
+        &call.host,
+        req.account_id,
+        account_label,
+        req.client_key_id,
+        key.name,
+        req.model_id,
+        operating_point,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    json_reply(&run)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunIdRequest {
+    run_id: String,
+}
+
+fn validate_run_id(run_id: &str) -> Result<(), ApiError> {
+    if run_id.is_empty() || run_id.len() > 100 {
+        Err(ApiError::invalid("runId 无效"))
+    } else {
+        Ok(())
+    }
+}
+
+async fn step_run(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: RunIdRequest = decode_json(&call)?;
+    validate_run_id(&req.run_id)?;
+    let run = runner::step_run(&call.host, &req.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    json_reply(&run)
+}
+
+async fn pause_run(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: RunIdRequest = decode_json(&call)?;
+    validate_run_id(&req.run_id)?;
+    let run = runner::pause_run(&call.host, &req.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    json_reply(&run)
+}
+
+async fn resume_run(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: RunIdRequest = decode_json(&call)?;
+    validate_run_id(&req.run_id)?;
+    let run = runner::resume_run(&call.host, &req.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    json_reply(&run)
+}
+
+async fn stop_run(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: RunIdRequest = decode_json(&call)?;
+    validate_run_id(&req.run_id)?;
+    let run = runner::stop_run(&call.host, &req.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    json_reply(&run)
+}
+
+async fn delete_run(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let req: RunIdRequest = decode_json(&call)?;
+    validate_run_id(&req.run_id)?;
+    let deleted = runner::delete_run(&call.host, &req.run_id)
+        .await
+        .map_err(ApiError::from)?;
+    json_reply(&json!({ "deleted": deleted }))
 }
 
 fn require_empty_body(call: &TypedCall<ManagementRequest>) -> Result<(), ApiError> {
@@ -316,6 +526,17 @@ impl From<PluginFault> for ApiError {
             Self::new(409, "conflict", "记录已更新，请重新加载后再试")
         } else {
             Self::new(502, "host_callback", "宿主操作未完成")
+        }
+    }
+}
+
+impl From<runner::RunError> for ApiError {
+    fn from(error: runner::RunError) -> Self {
+        match error {
+            runner::RunError::NotFound(msg) => Self::new(404, "not_found", msg),
+            runner::RunError::Conflict(msg) => Self::new(409, "conflict", msg),
+            runner::RunError::Invalid(msg) => Self::invalid(msg),
+            runner::RunError::Host(fault) => Self::from(fault),
         }
     }
 }

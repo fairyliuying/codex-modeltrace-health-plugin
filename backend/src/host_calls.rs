@@ -1,19 +1,27 @@
-//! 宿主回调的薄封装：账号、Key、模型、状态与受管 HTTP。
+//! 宿主回调的薄封装：账号、Key、模型执行流、状态与受管 HTTP。
 //!
 //! 插件不读取原始凭据；发题时只传账号 ID 与 Key ID，由宿主执行。
 
 use gateway_plugin_sdk::{
-    call::host::{
-        AuthListRequest, AuthListResult, HttpRequest, KeyListRequest, KeyListResult,
-        ModelListRequest, ModelListResult, StateGetRequest, StateGetResult, StatePutRequest,
-        StatePutResult,
+    call::{
+        host::{
+            AuthListRequest, AuthListResult, HttpRequest, KeyListRequest, KeyListResult,
+            ModelEventBatch, ModelExecuteRequest, ModelListRequest, ModelListResult,
+            ModelStreamCloseRequest, ModelStreamReadRequest, ModelStreamReadResult,
+            ModelStreamResult, StateDeleteRequest, StateDeleteResult, StateGetRequest,
+            StateGetResult, StatePutRequest, StatePutResult, MODEL_EXECUTE_STREAM,
+            MODEL_STREAM_CLOSE, MODEL_STREAM_READ,
+        },
+        model::{CanonicalEvent, WirePayload, MAX_EXECUTION_PAYLOAD_BYTES},
     },
     client::{HostClient, SessionError},
     ErrorCode, PluginFault,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
-const MAXIMUM_HTTP_BYTES: usize = 256 * 1024;
+const MAXIMUM_JSON_HTTP_BYTES: usize = 256 * 1024;
+const INITIAL_STREAM_READ_BYTES: u32 = 256 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 3;
 
 pub(crate) async fn list_accounts(host: &HostClient) -> Result<AuthListResult, PluginFault> {
     metadata(
@@ -79,6 +87,67 @@ pub(crate) async fn put_state(
     metadata(host, "host.state.put", request).await
 }
 
+pub(crate) async fn delete_state(
+    host: &HostClient,
+    request: &StateDeleteRequest,
+) -> Result<StateDeleteResult, PluginFault> {
+    metadata(host, "host.state.delete", request).await
+}
+
+/// 经宿主受管 HTTP 读取原始字节（支持最多 3 次 301/302/307/308 重定向）。
+pub(crate) async fn http_get_bytes(
+    host: &HostClient,
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>), PluginFault> {
+    let mut current_url = url.to_owned();
+    for _ in 0..=MAX_HTTP_REDIRECTS {
+        let mut response = host
+            .http(
+                HttpRequest {
+                    method: "GET".to_owned(),
+                    url: current_url.clone(),
+                    headers: vec![
+                        ("accept".to_owned(), accept.as_bytes().to_vec()),
+                        ("user-agent".to_owned(), b"modeltrace-health/0.1.0".to_vec()),
+                    ],
+                },
+                Vec::new(),
+            )
+            .await?;
+        let status = response.status;
+        if matches!(status, 301 | 302 | 307 | 308) {
+            let location = response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .and_then(|(_, v)| std::str::from_utf8(v).ok())
+                .map(str::to_owned);
+            let _ = response.body.close().await;
+            if let Some(next_url) = location.filter(|u| u.starts_with("https://")) {
+                current_url = next_url;
+                continue;
+            }
+            return Ok((status, Vec::new()));
+        }
+        let mut stream = response.body;
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.read().await? {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                let _ = stream.close().await;
+                return Err(PluginFault::new(
+                    ErrorCode::Fault,
+                    "远程响应超过大小限制",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok((status, body));
+    }
+    Err(PluginFault::new(ErrorCode::Fault, "远程请求重定向次数过多"))
+}
+
 /// 经宿主受管 HTTP 读取一个 JSON 文档（检查指纹库更新用）。
 ///
 /// 返回 HTTP 状态与解析后的 JSON；非 2xx 时 JSON 为 `Null`。
@@ -86,38 +155,173 @@ pub(crate) async fn http_get_json(
     host: &HostClient,
     url: &str,
 ) -> Result<(u16, serde_json::Value), PluginFault> {
-    let response = host
-        .http(
-            HttpRequest {
-                method: "GET".to_owned(),
-                url: url.to_owned(),
-                headers: vec![
-                    ("accept".to_owned(), "application/json".into()),
-                    ("user-agent".to_owned(), "modeltrace-health/0.1.0".into()),
-                ],
-            },
-            Vec::new(),
-        )
-        .await?;
-    let status = response.status;
-    let mut stream = response.body;
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.read().await? {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAXIMUM_HTTP_BYTES {
-            let _ = stream.close().await;
-            return Err(PluginFault::new(
-                ErrorCode::Fault,
-                "远程响应超过大小限制",
-            ));
-        }
-    }
+    let (status, body) =
+        http_get_bytes(host, url, "application/json", MAXIMUM_JSON_HTTP_BYTES).await?;
     if !(200..300).contains(&status) {
         return Ok((status, serde_json::Value::Null));
     }
     let value = serde_json::from_slice(&body)
         .map_err(|_| PluginFault::new(ErrorCode::Fault, "远程响应不是有效 JSON"))?;
     Ok((status, value))
+}
+
+/// 单次流式模型探测的收集结果。
+pub(crate) struct ModelStreamOutput {
+    pub request_id: String,
+    pub text: String,
+    pub response_model: Option<String>,
+}
+
+/// 经宿主 `host.model.execute_stream` 发送一次探测并读取完整文本。
+pub(crate) async fn execute_model_stream(
+    host: &HostClient,
+    request: &ModelExecuteRequest,
+    body: Vec<u8>,
+) -> Result<ModelStreamOutput, PluginFault> {
+    let params = serde_json::to_value(request).map_err(|_| invalid_callback())?;
+    let started_reply = host
+        .call(MODEL_EXECUTE_STREAM, params, body)
+        .await
+        .map_err(SessionError::into_plugin_fault)?;
+    let started: ModelStreamResult =
+        serde_json::from_value(started_reply.result).map_err(|_| invalid_callback())?;
+
+    let mut canonical_text = String::new();
+    let mut wire_text = String::new();
+    let mut response_model: Option<String> = None;
+    let mut read_budget = INITIAL_STREAM_READ_BYTES;
+
+    loop {
+        let read_params = serde_json::to_value(&ModelStreamReadRequest {
+            stream: started.stream.clone(),
+            maximum_bytes: read_budget,
+        })
+        .map_err(|_| invalid_callback())?;
+
+        let reply = match host
+            .call(MODEL_STREAM_READ, read_params, Vec::new())
+            .await
+            .map_err(SessionError::into_plugin_fault)
+        {
+            Ok(reply) => reply,
+            Err(err)
+                if err.code == ErrorCode::Capacity
+                    && (read_budget as usize) < MAX_EXECUTION_PAYLOAD_BYTES =>
+            {
+                let next = (read_budget as usize)
+                    .saturating_mul(2)
+                    .min(MAX_EXECUTION_PAYLOAD_BYTES);
+                read_budget = u32::try_from(next).unwrap_or(u32::MAX);
+                continue;
+            }
+            Err(err) => {
+                let _ = close_model_stream(host, &started.stream).await;
+                return Err(err);
+            }
+        };
+
+        let meta: ModelStreamReadResult = match serde_json::from_value(reply.result) {
+            Ok(meta) => meta,
+            Err(_) => {
+                let _ = close_model_stream(host, &started.stream).await;
+                return Err(invalid_callback());
+            }
+        };
+
+        if !reply.payload.is_empty() {
+            let batch = match ModelEventBatch::decode(&reply.payload) {
+                Ok(batch) => batch,
+                Err(_) => {
+                    let _ = close_model_stream(host, &started.stream).await;
+                    return Err(PluginFault::new(
+                        ErrorCode::Fault,
+                        "模型流事件批次解码失败",
+                    ));
+                }
+            };
+            for event in batch.events {
+                if !event.facts.is_empty() {
+                    for canonical in event.facts {
+                        match canonical {
+                            CanonicalEvent::Started { model: Some(model), .. }
+                            | CanonicalEvent::Completed { model: Some(model), .. } => {
+                                response_model = Some(model);
+                            }
+                            CanonicalEvent::TextDelta { text, .. } => {
+                                canonical_text.push_str(&text);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(wire) = event.wire {
+                    extract_wire_text(&wire.payload, &mut wire_text, &mut response_model);
+                }
+            }
+        }
+
+        if meta.end {
+            break;
+        }
+    }
+
+    let text = if !canonical_text.is_empty() {
+        canonical_text
+    } else {
+        wire_text
+    };
+    Ok(ModelStreamOutput {
+        request_id: started.request_id,
+        text,
+        response_model,
+    })
+}
+
+async fn close_model_stream(host: &HostClient, stream_id: &str) -> Result<(), PluginFault> {
+    let params = serde_json::to_value(&ModelStreamCloseRequest {
+        stream: stream_id.to_owned(),
+    })
+    .map_err(|_| invalid_callback())?;
+    let _ = host
+        .call(MODEL_STREAM_CLOSE, params, Vec::new())
+        .await
+        .map_err(SessionError::into_plugin_fault)?;
+    Ok(())
+}
+
+/// 仅当宿主未提供 canonical 文本事件时，从 OpenAI Responses/Chat JSON wire 事件提取文本。
+fn extract_wire_text(
+    payload: &WirePayload,
+    out: &mut String,
+    response_model: &mut Option<String>,
+) {
+    let value = match payload {
+        WirePayload::Json { data, .. } => Some(data),
+        WirePayload::WebSocket { data: Some(data), .. } => Some(data),
+        _ => None,
+    };
+    let Some(data) = value else {
+        return;
+    };
+    if let Some(model) = data
+        .get("model")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.pointer("/response/model").and_then(|v| v.as_str()))
+    {
+        *response_model = Some(model.to_owned());
+    }
+    let event_type = data.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+    if event_type == "response.output_text.delta" {
+        if let Some(delta) = data.get("delta").and_then(|v| v.as_str()) {
+            out.push_str(delta);
+        }
+        return;
+    }
+    if let Some(delta) = data
+        .pointer("/choices/0/delta/content")
+        .and_then(|v| v.as_str())
+    {
+        out.push_str(delta);
+    }
 }
 
 async fn metadata<I, O>(host: &HostClient, method: &str, input: &I) -> Result<O, PluginFault>
@@ -137,5 +341,5 @@ where
 }
 
 fn invalid_callback() -> PluginFault {
-    PluginFault::new(ErrorCode::Fault, "宿主回调返回了无效响应")
+    PluginFault::new(ErrorCode::Fault, "宿主返回了意外的回调结果")
 }
