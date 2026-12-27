@@ -21,7 +21,7 @@
 - **页面用宿主官方 UI 库**：Vue 3 + `@codex-proxy/ui`，
   与管理端保持原生观感，主题随宿主明暗切换。
 
-## 当前状态（骨架）
+## 当前状态
 
 已完成：
 
@@ -32,14 +32,19 @@
   `POST api/bank/check-update`（手动检查指纹库更新并记录检查结果）。
 - 命令行：`ping`、`bank`。
 - 前端页面：账号 / Key / 模型选择、指纹库信息与检查更新、历史占位。
-- 指纹数字解析的 Rust 实现与单元测试。
+- **指纹归因算法的 Rust 移植**（`backend/src/fingerprint/`）：数字解析
+  （含字母分隔切分 run、取最长 run）、v6 特征提取、指纹库张量解码与
+  Absolute-Dominance v6 打分（多视角 PV/vMF/KRR、兄弟专家、联合后验与
+  显著优势拒绝决策、家族聚合）。只移植归因路径，不含录入/建库与题目
+  生成；内置库恒为 v6 统一库，上游单模型 fallback 不移植。
+  与上游 Python 实现的对照测试在 `backend/tests/parity.rs`
+  （期望值由 `scripts/gen_parity_vectors.py` 生成）：7 个归因案例的
+  预测/决策/排名精确一致，概率类数值误差在 1e-6 容差内。
 
 未完成（明确返回未实现，不伪造结果）：
 
-- 指纹归因算法的 Rust 移植与上游 Python 对照测试
-  （`backend/src/fingerprint.rs`）。
 - 检测执行：3 轮发题、暂停/续测、重试预算、报告与历史落盘
-  （`POST api/runs/start` 当前返回 501）。
+  （`POST api/runs/start` 当前返回 501；归因入口已就绪，待接宿主发题）。
 - 指纹库下载替换（`POST api/bank/update` 当前返回 501）：
   待确认插件私有数据目录约定后实现校验、兼容门禁与回滚。
 
@@ -53,7 +58,9 @@ backend/               Rust 后端（gateway-plugin-sdk，git 依赖锁定 rev�
   src/management.rs    管理路由
   src/host_calls.rs    宿主回调封装（账号/Key/模型/状态/受管 HTTP）
   src/bank.rs          内置指纹库元信息
-  src/fingerprint.rs   指纹算法 Rust 移植
+  src/fingerprint.rs   指纹归因 API（解析/归因入口/家族聚合）
+  src/fingerprint/     静态表、特征提取、张量解码与 v6 打分引擎
+  tests/parity.rs      与上游 Python 的对照测试
 frontend/              Vue 3 + @codex-proxy/ui 页面（Vite 构建为 app.js/app.css）
 vendor/modeltrace/     指纹库快照、来源记录与上游许可证
 scripts/package.sh     构建并打包插件

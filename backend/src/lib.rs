@@ -6,7 +6,7 @@
 mod app;
 mod bank;
 mod command;
-mod fingerprint;
+pub mod fingerprint;
 mod host_calls;
 mod management;
 mod manifest;

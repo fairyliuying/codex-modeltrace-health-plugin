@@ -10,6 +10,11 @@ use std::sync::OnceLock;
 const BANK_JSON: &str = include_str!("../../vendor/modeltrace/data/unified_bank.json");
 const SOURCE_JSON: &str = include_str!("../../vendor/modeltrace/SOURCE.json");
 
+/// 内置指纹库原始 JSON（归因算法解码 v6_portable 张量时使用）。
+pub(crate) fn bank_json() -> &'static str {
+    BANK_JSON
+}
+
 /// 上游仓库与指纹库文件路径，检查更新时使用。
 pub(crate) const UPSTREAM_REPOSITORY: &str = "xqy2006/ModelTrace";
 pub(crate) const UPSTREAM_BANK_PATH: &str = "data/unified_bank.json";
