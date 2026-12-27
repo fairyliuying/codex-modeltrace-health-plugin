@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import type { BankUpdateCheck, OperatingPoint, RunRecord, Snapshot } from './api'
-import { ZButton, ZConfigProvider, ZEmpty, ZSelect, ZTag } from '@codex-proxy/ui'
+import { ZButton, ZConfigProvider, ZEmpty, ZPagination, ZSelect, ZTag } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
-import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch, watchEffect } from 'vue'
 import {
   checkBankUpdate,
   fetchModels,
@@ -73,6 +73,15 @@ const operatingPointOptions = [
 
 const accounts = computed(() => snapshot.value?.accounts ?? [])
 const enabledAccounts = computed(() => accounts.value.filter(account => account.enabled))
+const pageSize = shallowRef(20)
+const currentPage = shallowRef(1)
+const selectAllBox = shallowRef<HTMLInputElement | null>(null)
+const pageCount = computed(() => Math.max(1, Math.ceil(accounts.value.length / pageSize.value)))
+const pageAccounts = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return accounts.value.slice(start, start + pageSize.value)
+})
+const pageEnabledAccounts = computed(() => pageAccounts.value.filter(account => account.enabled))
 const keyOptions = computed(() =>
   (snapshot.value?.keys ?? []).map(key => ({
     label: key.name,
@@ -95,9 +104,15 @@ const latestByAccount = computed(() => {
 })
 
 const selectedCount = computed(() => selectedIds.value.length)
-const allEnabledSelected = computed(() =>
-  enabledAccounts.value.length > 0
-  && enabledAccounts.value.every(account => selectedIds.value.includes(account.accountId)),
+const pageSelectedEnabledCount = computed(() =>
+  pageEnabledAccounts.value.filter(account => selectedIds.value.includes(account.accountId)).length,
+)
+const allPageSelected = computed(() =>
+  pageEnabledAccounts.value.length > 0
+  && pageSelectedEnabledCount.value === pageEnabledAccounts.value.length,
+)
+const pageIndeterminate = computed(() =>
+  pageSelectedEnabledCount.value > 0 && !allPageSelected.value,
 )
 const canStart = computed(() =>
   !loading.value
@@ -161,8 +176,43 @@ function toggleAccount(accountId: string, checked: boolean) {
 function toggleAll(checked: boolean) {
   if (batchRunning.value)
     return
-  selectedIds.value = checked ? enabledAccounts.value.map(account => account.accountId) : []
+  const pageIds = new Set(pageEnabledAccounts.value.map(account => account.accountId))
+  const next = new Set(selectedIds.value)
+  for (const id of pageIds) {
+    if (checked)
+      next.add(id)
+    else
+      next.delete(id)
+  }
+  selectedIds.value = [...next]
 }
+
+function clearSelection() {
+  if (batchRunning.value)
+    return
+  selectedIds.value = []
+}
+
+function onPageChange(page: number) {
+  currentPage.value = page
+}
+
+function onPageSizeChange(size: number) {
+  pageSize.value = size
+  currentPage.value = 1
+}
+
+watch([accounts, pageSize], () => {
+  if (currentPage.value > pageCount.value)
+    currentPage.value = pageCount.value
+  if (currentPage.value < 1)
+    currentPage.value = 1
+})
+
+watchEffect(() => {
+  if (selectAllBox.value)
+    selectAllBox.value.indeterminate = pageIndeterminate.value
+})
 
 function statusText(accountId: string): string {
   const state = rowStates.value[accountId]
@@ -559,17 +609,21 @@ onBeforeUnmount(() => {
       </div>
 
       <section class="toolbar">
-        <ZButton type="primary" :disabled="!canStart" :loading="batchRunning" @click="onStartBatch">
-          开始测试{{ selectedCount ? ` (${selectedCount})` : '' }}
-        </ZButton>
-        <ZButton v-if="batchRunning" :disabled="stopRequested" @click="onStopBatch">
-          停止测试
-        </ZButton>
-        <ZButton :disabled="loading" @click="loadSnapshot">
-          刷新
-        </ZButton>
         <span v-if="progressText" class="muted text-z-sm">进度 {{ progressText }}</span>
-        <span class="muted text-z-xs">已选 {{ selectedCount }} / {{ enabledAccounts.length }}</span>
+        <div class="toolbar-actions">
+          <ZButton :disabled="loading" @click="loadSnapshot">
+            刷新
+          </ZButton>
+          <ZButton v-if="selectedCount > 0" :disabled="batchRunning" @click="clearSelection">
+            清空已选
+          </ZButton>
+          <ZButton v-if="batchRunning" :disabled="stopRequested" @click="onStopBatch">
+            停止测试
+          </ZButton>
+          <ZButton type="primary" :disabled="!canStart" :loading="batchRunning" @click="onStartBatch">
+            开始测试{{ selectedCount ? ` (${selectedCount})` : '' }}
+          </ZButton>
+        </div>
       </section>
 
       <div class="overflow-x-auto table-wrap">
@@ -578,10 +632,11 @@ onBeforeUnmount(() => {
             <tr>
               <th class="check-col">
                 <input
+                  ref="selectAllBox"
                   type="checkbox"
-                  :checked="allEnabledSelected"
-                  :disabled="batchRunning || enabledAccounts.length === 0"
-                  aria-label="全选账号"
+                  :checked="allPageSelected"
+                  :disabled="batchRunning || pageEnabledAccounts.length === 0"
+                  aria-label="全选当前页账号"
                   @change="toggleAll(($event.target as HTMLInputElement).checked)"
                 >
               </th>
@@ -592,7 +647,7 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody v-if="accounts.length">
-            <tr v-for="account in accounts" :key="account.accountId">
+            <tr v-for="account in pageAccounts" :key="account.accountId">
               <td class="check-col">
                 <input
                   type="checkbox"
@@ -630,6 +685,21 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
         <ZEmpty v-if="!loading && accounts.length === 0" description="没有可显示的账号" />
+      </div>
+
+      <div class="pagination-bar">
+        <span class="muted text-z-sm">共 {{ accounts.length }} 个账号</span>
+        <span class="muted text-z-sm">已选 {{ selectedCount }} 个</span>
+        <span class="muted text-z-sm">第 {{ currentPage }} / {{ pageCount }} 页</span>
+        <ZPagination
+          :total="accounts.length"
+          :current-page="currentPage"
+          :page-size="pageSize"
+          :page-sizes="[20, 50, 100]"
+          :disabled="loading"
+          @update:current-page="onPageChange"
+          @update:page-size="onPageSizeChange"
+        />
       </div>
 
       <div v-if="detailAccountId" class="detail-overlay" @click.self="detailAccountId = null">
