@@ -44,6 +44,9 @@ const runs = shallowRef<RunRecord[]>([])
 const selectedIds = shallowRef<string[]>([])
 const rowStates = shallowRef<Record<string, RowState>>({})
 const batchRunning = shallowRef(false)
+const singleRunningIds = shallowRef<string[]>([])
+const nowMs = shallowRef(Date.now())
+let clockTimer: ReturnType<typeof setInterval> | undefined
 const stopRequested = shallowRef(false)
 const detailAccountId = shallowRef<string | null>(null)
 
@@ -114,9 +117,11 @@ const allPageSelected = computed(() =>
 const pageIndeterminate = computed(() =>
   pageSelectedEnabledCount.value > 0 && !allPageSelected.value,
 )
+const anySingleRunning = computed(() => singleRunningIds.value.length > 0)
 const canStart = computed(() =>
   !loading.value
   && !batchRunning.value
+  && !anySingleRunning.value
   && !modelsLoading.value
   && selectedCount.value > 0
   && Boolean(clientKeyId.value && modelId.value),
@@ -273,11 +278,44 @@ function resultText(accountId: string): string {
   return `未确认 · Top1 ${analysis.predictionName}`
 }
 
-function resultTime(accountId: string): string {
+function lastTestMs(accountId: string): number | null {
   const run = latestByAccount.value.get(accountId)
   if (!run)
-    return ''
-  return formatTime(run.finishedAtMs ?? run.updatedAtMs)
+    return null
+  return run.finishedAtMs ?? run.updatedAtMs
+}
+
+function lastTestRelative(accountId: string): string {
+  const ms = lastTestMs(accountId)
+  if (ms == null)
+    return '—'
+  const diffMin = Math.floor(Math.max(0, nowMs.value - ms) / 60000)
+  if (diffMin < 1)
+    return '刚刚'
+  if (diffMin < 60)
+    return `${diffMin}分钟前`
+  return `${Math.floor(diffMin / 60)}小时前`
+}
+
+function lastTestExact(accountId: string): string | undefined {
+  const ms = lastTestMs(accountId)
+  return ms == null ? undefined : formatTime(ms)
+}
+
+function isRowBusy(accountId: string): boolean {
+  if (singleRunningIds.value.includes(accountId))
+    return true
+  const phase = rowStates.value[accountId]?.phase
+  return phase === 'queued' || phase === 'running'
+}
+
+function canTestAccount(account: { accountId: string, enabled: boolean }): boolean {
+  return account.enabled
+    && !loading.value
+    && !modelsLoading.value
+    && !batchRunning.value
+    && Boolean(clientKeyId.value && modelId.value)
+    && !isRowBusy(account.accountId)
 }
 
 function hasDetail(accountId: string): boolean {
@@ -444,8 +482,34 @@ async function onStartBatch() {
     await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, () => worker()))
   }
   finally {
+    const stopped = stopRequested.value
     batchRunning.value = false
     stopRequested.value = false
+    // 批量测试正常跑完后自动取消之前的选中；中途停止则保留选中，方便重新测试。
+    if (!stopped)
+      selectedIds.value = []
+  }
+}
+
+async function onTestAccount(accountId: string) {
+  const account = accounts.value.find(item => item.accountId === accountId)
+  if (!account || !canTestAccount(account))
+    return
+  const settings = {
+    clientKeyId: clientKeyId.value,
+    modelId: modelId.value,
+    operatingPoint: operatingPoint.value,
+    rounds: rounds.value,
+    reasoningEffort: reasoningEffort.value,
+  }
+  singleRunningIds.value = [...singleRunningIds.value, accountId]
+  error.value = ''
+  try {
+    await runAccount(accountId, settings)
+  }
+  finally {
+    singleRunningIds.value = singleRunningIds.value.filter(id => id !== accountId)
+    nowMs.value = Date.now()
   }
 }
 
@@ -524,10 +588,15 @@ function formatTime(ms: number): string {
 
 onMounted(() => {
   void loadSnapshot()
+  clockTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 30_000)
 })
 
 onBeforeUnmount(() => {
   stopRequested.value = true
+  if (clockTimer !== undefined)
+    clearInterval(clockTimer)
 })
 </script>
 
@@ -544,16 +613,16 @@ onBeforeUnmount(() => {
           <ZSelect v-model="modelId" :options="modelOptions" :disabled="batchRunning || modelsLoading || !clientKeyId" placeholder="选择模型" />
         </label>
         <label class="setting setting-narrow">
+          <span>思考档位</span>
+          <ZSelect v-model="reasoningEffort" :options="reasoningEffortOptions" :disabled="batchRunning" />
+        </label>
+        <label class="setting setting-narrow">
           <span>测试轮数</span>
           <ZSelect v-model="rounds" :options="roundOptions" :disabled="batchRunning" />
         </label>
         <label class="setting setting-narrow">
           <span>并发数量</span>
           <ZSelect v-model="concurrency" :options="concurrencyOptions" :disabled="batchRunning" />
-        </label>
-        <label class="setting setting-narrow">
-          <span>思考档位</span>
-          <ZSelect v-model="reasoningEffort" :options="reasoningEffortOptions" :disabled="batchRunning" />
         </label>
         <label class="setting setting-narrow">
           <span>归因档位</span>
@@ -643,7 +712,8 @@ onBeforeUnmount(() => {
               <th>账号</th>
               <th>测试状态</th>
               <th>测试结果</th>
-              <th>操作</th>
+              <th>上一次测试时间</th>
+              <th class="actions-col">操作</th>
             </tr>
           </thead>
           <tbody v-if="accounts.length">
@@ -673,13 +743,25 @@ onBeforeUnmount(() => {
               <td>
                 <div class="result-cell">
                   <span>{{ resultText(account.accountId) }}</span>
-                  <span v-if="resultTime(account.accountId)" class="muted text-z-xs">{{ resultTime(account.accountId) }}</span>
                 </div>
               </td>
-              <td>
-                <ZButton size="small" :disabled="!hasDetail(account.accountId)" @click="detailAccountId = account.accountId">
-                  详情
-                </ZButton>
+              <td class="time-col" :title="lastTestExact(account.accountId)">
+                {{ lastTestRelative(account.accountId) }}
+              </td>
+              <td class="actions-col">
+                <div class="row-actions">
+                  <ZButton
+                    size="small"
+                    :disabled="!canTestAccount(account)"
+                    :loading="singleRunningIds.includes(account.accountId)"
+                    @click="onTestAccount(account.accountId)"
+                  >
+                    测试
+                  </ZButton>
+                  <ZButton size="small" :disabled="!hasDetail(account.accountId)" @click="detailAccountId = account.accountId">
+                    报告
+                  </ZButton>
+                </div>
               </td>
             </tr>
           </tbody>
