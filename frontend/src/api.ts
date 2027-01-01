@@ -1,10 +1,38 @@
+export interface AccountGroup {
+  id: string
+  name: string
+}
+
+export interface GroupOption extends AccountGroup {
+  enabled: boolean
+}
+
 export interface AccountSummary {
   accountId: string
   name: string
   email: string | null
   planType: string | null
   groupIds?: string[]
+  groups?: AccountGroup[]
+  canRestore?: boolean
   enabled: boolean
+}
+
+export interface GroupsResponse {
+  accounts: Record<string, Pick<Required<AccountSummary>, 'groupIds' | 'groups' | 'canRestore'>>
+  groupOptions: GroupOption[]
+  coolingGroupId: string
+  groupsError: string | null
+  groupsAvailable: boolean
+  coolingAvailable: boolean
+}
+
+export interface MoveAccountResult {
+  accountId: string
+  groups: AccountGroup[]
+  groupIds: string[]
+  canRestore: boolean
+  warning: string | null
 }
 
 export interface KeySummary {
@@ -196,6 +224,10 @@ export interface Snapshot {
   settings?: PluginSettings | null
   settingsError?: string | null
   groupsAvailable?: boolean
+  groupOptions?: GroupOption[]
+  coolingGroupId?: string
+  groupsError?: string | null
+  coolingAvailable?: boolean
 }
 
 async function requestJson<T>(method: string, path: string, data?: unknown): Promise<T> {
@@ -287,4 +319,20 @@ export function deleteRun(runId: string): Promise<{ deleted: boolean }> {
 
 export function saveSettings(settings: PluginSettings): Promise<PluginSettings> {
   return requestJson<PluginSettings>('POST', 'api/settings', settings)
+}
+
+export function fetchGroups(): Promise<GroupsResponse> {
+  return requestJson<GroupsResponse>('GET', 'api/groups')
+}
+
+export function saveCoolingConfig(coolingGroupId: string): Promise<{ coolingGroupId: string }> {
+  return requestJson('POST', 'api/cooling/config', { coolingGroupId })
+}
+
+export function moveAccount(
+  accountId: string,
+  action: 'cool' | 'restore',
+  coolingGroupId: string,
+): Promise<MoveAccountResult> {
+  return requestJson('POST', 'api/cooling/move', { accountId, action, coolingGroupId })
 }

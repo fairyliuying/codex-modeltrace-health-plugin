@@ -1,7 +1,7 @@
 //! 管理页面后端：快照、模型列表、检测执行（3 轮发题 / 暂停 / 续测 / 停止 / 历史），
 //! 以及指纹库检查更新、热更新（分片持久化 + v6_portable 兼容门禁）与回滚。
 
-use crate::{bank, host_calls, runner, settings};
+use crate::{bank, cooling, host_calls, runner, settings};
 use gateway_plugin_sdk::{
     call::{
         host::StatePutRequest,
@@ -38,6 +38,9 @@ pub(crate) fn registration() -> ManagementRegistration {
             get("api/snapshot"),
             post("api/models"),
             post("api/settings"),
+            post("api/cooling/config"),
+            post("api/cooling/move"),
+            get("api/groups"),
             get("api/bank"),
             post("api/bank/check-update"),
             post("api/bank/update"),
@@ -80,6 +83,44 @@ async fn route(call: TypedCall<ManagementRequest>) -> ApiResult {
     }
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/snapshot") => snapshot(call).await,
+        ("GET", "api/groups") => {
+            require_empty_body(&call)?;
+            let data = load_group_data(&call.host).await;
+            json_reply(&GroupsResponse {
+                accounts: data
+                    .accounts
+                    .iter()
+                    .map(|(id, groups)| {
+                        (
+                            id.clone(),
+                            GroupAccount {
+                                group_ids: groups.iter().map(|g| g.id.clone()).collect(),
+                                can_restore: data.origins.can_restore(
+                                    id,
+                                    &groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+                                ),
+                                groups: groups.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+                group_options: data.options,
+                cooling_group_id: data.cooling_group_id,
+                groups_error: data.error,
+                groups_available: data.available,
+                cooling_available: data.admin_available,
+            })
+        }
+        ("POST", "api/cooling/config") => {
+            let request: cooling::Config = decode_json(&call)?;
+            let config = cooling::save_config(&call.host, request).await?;
+            json_reply(&config)
+        }
+        ("POST", "api/cooling/move") => {
+            let request: cooling::MoveRequest = decode_json(&call)?;
+            let result = cooling::move_account(&call.host, request).await?;
+            json_reply(&result)
+        }
         ("POST", "api/models") => list_models(call).await,
         ("POST", "api/settings") => save_settings(call).await,
         ("GET", "api/bank") => {
@@ -112,6 +153,10 @@ struct SnapshotResponse {
     settings: Option<settings::Settings>,
     settings_error: Option<String>,
     groups_available: bool,
+    group_options: Vec<cooling::GroupOption>,
+    cooling_group_id: String,
+    groups_error: Option<String>,
+    cooling_available: bool,
 }
 
 #[derive(Serialize)]
@@ -122,6 +167,8 @@ struct AccountSummary {
     email: Option<String>,
     plan_type: Option<String>,
     group_ids: Vec<String>,
+    groups: Vec<cooling::Group>,
+    can_restore: bool,
     enabled: bool,
 }
 
@@ -133,11 +180,122 @@ struct KeySummary {
     enabled: bool,
 }
 
+struct GroupData {
+    accounts: std::collections::HashMap<String, Vec<cooling::Group>>,
+    options: Vec<cooling::GroupOption>,
+    cooling_group_id: String,
+    origins: cooling::OriginIndex,
+    available: bool,
+    admin_available: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupAccount {
+    group_ids: Vec<String>,
+    groups: Vec<cooling::Group>,
+    can_restore: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupsResponse {
+    accounts: std::collections::HashMap<String, GroupAccount>,
+    group_options: Vec<cooling::GroupOption>,
+    cooling_group_id: String,
+    groups_error: Option<String>,
+    groups_available: bool,
+    cooling_available: bool,
+}
+
+async fn load_group_data(host: &gateway_plugin_sdk::client::HostClient) -> GroupData {
+    let mut errors = Vec::new();
+    let options = match cooling::list_groups(host).await {
+        Ok(options) => options,
+        Err(err) => {
+            errors.push(format!("读取分组名称失败：{}", cooling::error_text(&err)));
+            Vec::new()
+        }
+    };
+    let (accounts, available, admin_available) = match cooling::account_groups(host).await {
+        Ok(mut accounts) => {
+            for groups in accounts.values_mut() {
+                for group in groups {
+                    if let Some(option) = options.iter().find(|option| option.id == group.id) {
+                        if !option.name.trim().is_empty() {
+                            group.name = option.name.clone();
+                        }
+                    }
+                }
+            }
+            (accounts, true, true)
+        }
+        Err(err) => {
+            errors.push(format!("读取账号分组失败：{}", cooling::error_text(&err)));
+            match host_calls::list_account_groups(host).await {
+                Ok(fallback) => (
+                    fallback
+                        .into_iter()
+                        .map(|(id, groups)| {
+                            let groups = groups
+                                .into_iter()
+                                .map(|group_id| {
+                                    let name = options
+                                        .iter()
+                                        .find(|option| option.id == group_id)
+                                        .map(|option| option.name.clone())
+                                        .unwrap_or_else(|| group_id.clone());
+                                    cooling::Group { id: group_id, name }
+                                })
+                                .collect();
+                            (id, groups)
+                        })
+                        .collect(),
+                    true,
+                    false,
+                ),
+                Err(_) => (Default::default(), false, false),
+            }
+        }
+    };
+    let cooling_group_id = match cooling::load_config(host).await {
+        Ok(config) => config.cooling_group_id,
+        Err(err) => {
+            errors.push(format!(
+                "读取降智冷却设置失败：{}",
+                cooling::error_text(&err)
+            ));
+            String::new()
+        }
+    };
+    let origins = match cooling::load_origins(host).await {
+        Ok(origins) => origins,
+        Err(err) => {
+            errors.push(format!("读取原分组记录失败：{}", cooling::error_text(&err)));
+            Default::default()
+        }
+    };
+    GroupData {
+        accounts,
+        options,
+        cooling_group_id,
+        origins,
+        available,
+        admin_available,
+        error: if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        },
+    }
+}
+
 async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
     require_empty_body(&call)?;
     let accounts = host_calls::list_accounts(&call.host).await?;
     let keys = host_calls::list_keys(&call.host).await?;
-    let groups = host_calls::list_account_groups(&call.host).await.ok();
+    let group_data = load_group_data(&call.host).await;
     let (saved_settings, settings_error) = match settings::load(&call.host).await {
         Ok(saved) => (saved, None),
         Err(err) => (
@@ -156,11 +314,23 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
         accounts: accounts
             .into_iter()
             .map(|account| AccountSummary {
-                group_ids: groups
-                    .as_ref()
-                    .and_then(|map| map.get(&account.account_id))
+                group_ids: group_data
+                    .accounts
+                    .get(&account.account_id)
+                    .map(|groups| groups.iter().map(|g| g.id.clone()).collect())
+                    .unwrap_or_default(),
+                groups: group_data
+                    .accounts
+                    .get(&account.account_id)
                     .cloned()
                     .unwrap_or_default(),
+                can_restore: group_data
+                    .accounts
+                    .get(&account.account_id)
+                    .is_some_and(|groups| {
+                        let ids: Vec<String> = groups.iter().map(|g| g.id.clone()).collect();
+                        group_data.origins.can_restore(&account.account_id, &ids)
+                    }),
                 account_id: account.account_id,
                 name: account.name,
                 email: account.email,
@@ -181,7 +351,11 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
         runs,
         settings: saved_settings,
         settings_error,
-        groups_available: groups.is_some(),
+        groups_available: group_data.available,
+        group_options: group_data.options,
+        cooling_group_id: group_data.cooling_group_id,
+        groups_error: group_data.error,
+        cooling_available: group_data.admin_available,
     })
 }
 
@@ -345,9 +519,11 @@ async fn update_bank(call: TypedCall<ManagementRequest>) -> ApiResult {
     let updated = bank::install_override(&call.host, target_commit, &bytes)
         .await
         .map_err(|err| match err {
-            bank::BankUpdateError::Incompatible(msg) => {
-                ApiError::new(422, "incompatible_bank", format!("指纹库兼容门禁未通过：{msg}"))
-            }
+            bank::BankUpdateError::Incompatible(msg) => ApiError::new(
+                422,
+                "incompatible_bank",
+                format!("指纹库兼容门禁未通过：{msg}"),
+            ),
             bank::BankUpdateError::TooLarge(msg) => ApiError::new(413, "bank_too_large", msg),
             bank::BankUpdateError::Host(fault) => ApiError::from(fault),
         })?;

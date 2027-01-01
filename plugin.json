@@ -149,6 +149,17 @@
                 "type": "object"
             },
             "schemaVersion": 1
+        },
+        {
+            "maximumBytes": 2359296,
+            "maximumRecords": 9,
+            "maximumValueBytes": 262144,
+            "migratesFrom": [],
+            "namespace": "cooling",
+            "schema": {
+                "type": "object"
+            },
+            "schemaVersion": 1
         }
     ],
     "version": "0.1.8"

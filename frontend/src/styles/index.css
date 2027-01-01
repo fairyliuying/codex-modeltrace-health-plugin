@@ -501,6 +501,10 @@ h2 {
   font-size: 0.75rem;
 }
 
+.group-cell {
+  overflow-wrap: anywhere;
+}
+
 .result-cell > * {
   align-self: flex-start;
 }
@@ -519,4 +523,38 @@ h2 {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem;
+}
+
+.group-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.group-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 12rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--z-color-split);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-pill-cooling {
+  color: var(--z-color-warning, #ad6800);
+  border-color: currentColor;
+}
+
+.cooling-setting {
+  flex: 0 1 auto;
+  width: min(24rem, 100%);
+}
+
+.cooling-action {
+  display: inline-flex;
 }

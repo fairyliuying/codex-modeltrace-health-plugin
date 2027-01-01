@@ -42,4 +42,17 @@ export function planLabel(account: AccountSummary): string {
   return account.planType?.trim() || '—'
 }
 
+export function accountGroups(account: AccountSummary): string[] {
+  return (account.groupIds ?? []).filter(group => group.trim().length > 0)
+}
+
+export function groupName(account: AccountSummary, id: string): string {
+  return account.groups?.find(group => group.id === id)?.name.trim() || id
+}
+
+export function groupLabel(account: AccountSummary): string {
+  const groups = accountGroups(account)
+  return groups.length ? groups.map(id => groupName(account, id)).join('、') : '—'
+}
+
 export const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })

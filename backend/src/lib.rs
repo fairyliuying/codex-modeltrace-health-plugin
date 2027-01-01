@@ -6,6 +6,7 @@
 mod app;
 mod bank;
 mod command;
+mod cooling;
 pub mod fingerprint;
 mod host_calls;
 mod management;
@@ -24,7 +25,7 @@ mod tests {
     fn manifest_and_plugin_build_cleanly() {
         let m = manifest().expect("plugin.json 清单应通过 SDK 校验");
         assert_eq!(m.name, "modeltrace-health");
-        assert_eq!(m.state.len(), 3);
+        assert_eq!(m.state.len(), 4);
         let _ = plugin().expect("插件处理器组装应成功");
     }
 }

@@ -5,10 +5,13 @@ import { zhHans } from '@codex-proxy/ui/locale'
 import { computed, onBeforeUnmount, onMounted, shallowRef, watch, watchEffect } from 'vue'
 import {
   checkBankUpdate,
+  fetchGroups,
   fetchModels,
   fetchRuns,
   fetchSnapshot,
+  moveAccount,
   rollbackBank,
+  saveCoolingConfig,
   saveSettings,
   startRun,
   stepRun,
@@ -16,7 +19,7 @@ import {
   updateBank,
 } from './api'
 import RunReport from './components/RunReport.vue'
-import { collator, modelMatches, planLabel } from './table'
+import { accountGroups, collator, groupLabel, groupName, modelMatches, planLabel } from './table'
 import type { ResultLabel } from './table'
 
 type RowPhase = 'idle' | 'queued' | 'running' | 'completed' | 'stopped' | 'failed'
@@ -116,7 +119,8 @@ const pageIndeterminate = computed(() =>
 )
 const anySingleRunning = computed(() => singleRunningIds.value.length > 0)
 const canStart = computed(() =>
-  !loading.value
+  movingAccountIds.value.length === 0
+  && !loading.value
   && !batchRunning.value
   && !anySingleRunning.value
   && !modelsLoading.value
@@ -301,6 +305,7 @@ function isRowBusy(accountId: string): boolean {
 
 function canTestAccount(account: { accountId: string, enabled: boolean }): boolean {
   return account.enabled
+    && !movingAccountIds.value.includes(account.accountId)
     && !loading.value
     && !modelsLoading.value
     && !batchRunning.value
@@ -312,10 +317,144 @@ function hasDetail(accountId: string): boolean {
   return Boolean(latestByAccount.value.get(accountId) || rowStates.value[accountId]?.runId || rowStates.value[accountId]?.error)
 }
 
-type SortKey = 'account' | 'plan' | 'status' | 'result' | 'time'
+const coolingGroupId = computed(() => snapshot.value?.coolingGroupId ?? '')
+const coolingSaving = shallowRef(false)
+const coolingSaved = shallowRef(false)
+const movingAccountIds = shallowRef<string[]>([])
+const groupsNotice = shallowRef('')
+
+const coolingOptions = computed(() => {
+  const groups = snapshot.value?.groupOptions ?? []
+  const options: { label: string, value: string, disabled?: boolean }[] = [
+    { label: '未设置', value: 'none' },
+    ...groups.map(group => ({
+      label: `${group.name || group.id}${group.enabled ? '' : '（已停用）'}`,
+      value: `group:${group.id}`,
+      disabled: !group.enabled,
+    })),
+  ]
+  const current = coolingGroupId.value
+  if (current && !groups.some(group => group.id === current))
+    options.push({ label: `${current}（不可用）`, value: `group:${current}`, disabled: true })
+  return options
+})
+
+const coolingSelection = computed({
+  get: () => coolingGroupId.value ? `group:${coolingGroupId.value}` : 'none',
+  set: (value: string) => {
+    void changeCoolingGroup(value === 'none' ? '' : value.replace(/^group:/, ''))
+  },
+})
+
+async function changeCoolingGroup(id: string) {
+  if (!snapshot.value || coolingSaving.value || movingAccountIds.value.length > 0 || id === coolingGroupId.value)
+    return
+  coolingSaving.value = true
+  coolingSaved.value = false
+  error.value = ''
+  try {
+    const result = await saveCoolingConfig(id)
+    if (snapshot.value)
+      snapshot.value = { ...snapshot.value, coolingGroupId: result.coolingGroupId }
+    coolingSaved.value = true
+  }
+  catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '保存降智冷却分组失败'
+  }
+  finally {
+    coolingSaving.value = false
+  }
+}
+
+function showsRestore(account: AccountSummary): boolean {
+  return Boolean(account.canRestore)
+    || Boolean(coolingGroupId.value && accountGroups(account).includes(coolingGroupId.value))
+}
+
+function coolingDisabled(account: AccountSummary): boolean {
+  const selected = (snapshot.value?.groupOptions ?? []).find(group => group.id === coolingGroupId.value)
+  return !coolingGroupId.value
+    || !snapshot.value?.coolingAvailable
+    || loading.value
+    || coolingSaving.value
+    || movingAccountIds.value.length > 0
+    || isRowBusy(account.accountId)
+    || (!showsRestore(account) && (!selected || !selected.enabled))
+}
+
+function coolingTitle(account: AccountSummary): string {
+  if (!coolingGroupId.value)
+    return '请先在“设置”中选择降智冷却分组'
+  if (showsRestore(account))
+    return account.canRestore ? '恢复到移入前保存的原分组' : '没有保存该账号的原分组，无法恢复'
+  const selected = (snapshot.value?.groupOptions ?? []).find(group => group.id === coolingGroupId.value)
+  return selected ? `将账号移入「${selected.name || selected.id}」，替换当前全部分组；原分组会先保存` : '降智冷却分组不可用'
+}
+
+async function refreshGroups() {
+  const data = await fetchGroups()
+  if (!snapshot.value)
+    return
+  snapshot.value = {
+    ...snapshot.value,
+    accounts: snapshot.value.accounts.map((account) => {
+      const group = data.accounts[account.accountId]
+      return {
+        ...account,
+        groupIds: group?.groupIds ?? [],
+        groups: group?.groups ?? [],
+        canRestore: group?.canRestore ?? false,
+      }
+    }),
+    groupOptions: data.groupOptions,
+    coolingGroupId: data.coolingGroupId,
+    groupsError: data.groupsError,
+    groupsAvailable: data.groupsAvailable,
+    coolingAvailable: data.coolingAvailable,
+  }
+}
+
+async function onCoolingAction(accountId: string) {
+  const account = accounts.value.find(item => item.accountId === accountId)
+  if (!account || coolingDisabled(account))
+    return
+  const action = showsRestore(account) ? 'restore' : 'cool'
+  movingAccountIds.value = [...movingAccountIds.value, accountId]
+  error.value = ''
+  groupsNotice.value = ''
+  try {
+    const result = await moveAccount(accountId, action, coolingGroupId.value)
+    if (snapshot.value) {
+      snapshot.value = {
+        ...snapshot.value,
+        accounts: snapshot.value.accounts.map(item => item.accountId === accountId
+          ? { ...item, groups: result.groups, groupIds: result.groupIds, canRestore: result.canRestore }
+          : item),
+      }
+    }
+    groupsNotice.value = result.warning ?? ''
+  }
+  catch (cause) {
+    const message = cause instanceof Error ? cause.message : '修改账号分组失败'
+    try {
+      await refreshGroups()
+      error.value = message
+    }
+    catch (refreshCause) {
+      const refreshMessage = refreshCause instanceof Error ? refreshCause.message : '读取分组失败'
+      error.value = `${message}；刷新分组失败：${refreshMessage}`
+    }
+  }
+  finally {
+    movingAccountIds.value = movingAccountIds.value.filter(id => id !== accountId)
+  }
+}
+
+type SortKey = 'account' | 'plan' | 'group' | 'status' | 'result' | 'time'
 const sortableColumns: { key: SortKey, label: string }[] = [
   { key: 'account', label: '账号' },
   { key: 'plan', label: '套餐' },
+  { key: 'group', label: '分组' },
   { key: 'status', label: '测试状态' },
   { key: 'result', label: '测试结果' },
   { key: 'time', label: '上一次测试时间' },
@@ -324,6 +463,7 @@ const sortKey = shallowRef<SortKey | null>(null)
 const sortDirection = shallowRef<'asc' | 'desc'>('asc')
 const accountFilter = shallowRef('')
 const planFilter = shallowRef('all')
+const groupFilter = shallowRef('all')
 const resultFilter = shallowRef<'all' | ResultLabel>('all')
 
 function uniqueSorted(values: string[]): string[] {
@@ -343,6 +483,23 @@ const planFilterOptions = computed(() => [
     value: value === '—' ? 'missing' : `value:${value}`,
   })),
 ])
+const groupFilterOptions = computed(() => {
+  const names = new Map<string, string>()
+  for (const account of accounts.value) {
+    for (const id of accountGroups(account))
+      names.set(id, groupName(account, id))
+  }
+  const ids = [...names.keys()].sort((a, b) =>
+    collator.compare(names.get(a) ?? a, names.get(b) ?? b) || collator.compare(a, b),
+  )
+  const options = [
+    { label: '全部', value: 'all' },
+    ...ids.map(value => ({ label: names.get(value) || value, value: `value:${value}` })),
+  ]
+  if (accounts.value.some(account => accountGroups(account).length === 0))
+    options.push({ label: '—', value: 'missing' })
+  return options
+})
 const resultFilterOptions: { label: string, value: 'all' | ResultLabel }[] = [
   { label: '全部', value: 'all' },
   { label: '未降智', value: '未降智' },
@@ -352,12 +509,14 @@ const resultFilterOptions: { label: string, value: 'all' | ResultLabel }[] = [
 const hasFilters = computed(() =>
   Boolean(accountFilter.value.trim())
   || planFilter.value !== 'all'
+  || groupFilter.value !== 'all'
   || resultFilter.value !== 'all',
 )
 
 function resetFilters() {
   accountFilter.value = ''
   planFilter.value = 'all'
+  groupFilter.value = 'all'
   resultFilter.value = 'all'
 }
 
@@ -389,6 +548,8 @@ function compareAccounts(a: AccountSummary, b: AccountSummary, key: SortKey): nu
         || collator.compare(a.accountId, b.accountId)
     case 'plan':
       return compareText(planLabel(a), planLabel(b), direction)
+    case 'group':
+      return compareText(groupLabel(a), groupLabel(b), direction)
     case 'status': {
       const diff = statusRank(a.accountId) - statusRank(b.accountId)
       if (diff)
@@ -432,6 +593,16 @@ const filteredAccounts = computed(() => {
       if (expected !== planFilter.value)
         return false
     }
+    if (groupFilter.value !== 'all') {
+      const groups = accountGroups(account)
+      if (groupFilter.value === 'missing') {
+        if (groups.length)
+          return false
+      }
+      else if (!groups.some(group => `value:${group}` === groupFilter.value)) {
+        return false
+      }
+    }
     if (resultFilter.value !== 'all' && resultText(account.accountId) !== resultFilter.value)
       return false
     return true
@@ -467,7 +638,7 @@ function ariaSort(key: SortKey): 'none' | 'ascending' | 'descending' {
   return sortDirection.value === 'asc' ? 'ascending' : 'descending'
 }
 
-watch([accountFilter, planFilter, resultFilter], () => {
+watch([accountFilter, planFilter, groupFilter, resultFilter], () => {
   currentPage.value = 1
 })
 
@@ -913,6 +1084,15 @@ onBeforeUnmount(() => {
         <p>{{ error }}</p>
       </div>
 
+      <div v-if="snapshot?.groupsError" class="error-panel" role="alert">
+        <strong>分组信息读取不完整</strong>
+        <p>{{ snapshot.groupsError }}</p>
+      </div>
+
+      <div v-if="groupsNotice" class="error-panel" role="status">
+        <p>{{ groupsNotice }}</p>
+      </div>
+
       <div v-if="settingsLoadError" class="error-panel" role="alert">
         <strong>无法恢复已保存的设置，自动保存已暂停</strong>
         <p>{{ settingsLoadError }}</p>
@@ -961,6 +1141,24 @@ onBeforeUnmount(() => {
         </label>
       </section>
       <p v-if="settingsSaveStatus" class="m-0 text-z-xs muted" role="status">{{ settingsSaveStatus }}</p>
+
+      <section class="bank-panel cooling-panel">
+        <label class="setting cooling-setting">
+          <span>降智冷却分组</span>
+          <ZSelect
+            v-model="coolingSelection"
+            :options="coolingOptions"
+            :disabled="loading || coolingSaving || movingAccountIds.length > 0 || !snapshot"
+            placeholder="选择降智冷却分组"
+            aria-label="降智冷却分组"
+          />
+        </label>
+        <p class="m-0 text-z-xs muted">
+          点击“降智冷却”会先保存账号原有分组，再将账号移入所选分组；点击“恢复”会恢复原分组。
+          <template v-if="coolingSaving">正在保存…</template>
+          <template v-else-if="coolingSaved">已自动保存</template>
+        </p>
+      </section>
 
       <section class="bank-panel">
         <div class="bank-panel-head">
@@ -1031,6 +1229,10 @@ onBeforeUnmount(() => {
           <ZSelect v-model="planFilter" size="small" :options="planFilterOptions" aria-label="筛选套餐" />
         </div>
         <div class="filter-field">
+          <span>分组</span>
+          <ZSelect v-model="groupFilter" size="small" :options="groupFilterOptions" aria-label="筛选分组" />
+        </div>
+        <div class="filter-field">
           <span>测试结果</span>
           <ZSelect v-model="resultFilter" size="small" :options="resultFilterOptions" aria-label="筛选测试结果" />
         </div>
@@ -1089,6 +1291,18 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td>{{ planLabel(account) }}</td>
+              <td class="group-cell">
+                <div v-if="accountGroups(account).length" class="group-list">
+                  <span
+                    v-for="id in accountGroups(account)"
+                    :key="id"
+                    class="group-pill"
+                    :class="{ 'group-pill-cooling': id === coolingGroupId }"
+                    :title="groupName(account, id)"
+                  >{{ groupName(account, id) }}</span>
+                </div>
+                <span v-else>—</span>
+              </td>
               <td>
                 <ZTag size="small" :type="statusType(account.accountId)">
                   {{ statusText(account.accountId) }}
@@ -1119,6 +1333,16 @@ onBeforeUnmount(() => {
                   >
                     测试
                   </ZButton>
+                  <span class="cooling-action" :title="coolingTitle(account)">
+                    <ZButton
+                      size="small"
+                      :disabled="coolingDisabled(account)"
+                      :loading="movingAccountIds.includes(account.accountId)"
+                      @click="onCoolingAction(account.accountId)"
+                    >
+                      {{ showsRestore(account) ? '恢复' : '降智冷却' }}
+                    </ZButton>
+                  </span>
                   <ZButton size="small" :disabled="!hasDetail(account.accountId)" @click="detailAccountId = account.accountId">
                     报告
                   </ZButton>
