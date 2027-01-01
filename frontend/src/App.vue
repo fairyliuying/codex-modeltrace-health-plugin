@@ -16,7 +16,7 @@ import {
   updateBank,
 } from './api'
 import RunReport from './components/RunReport.vue'
-import { accountGroups, collator, groupLabel, modelMatches, planLabel } from './table'
+import { collator, modelMatches, planLabel } from './table'
 import type { ResultLabel } from './table'
 
 type RowPhase = 'idle' | 'queued' | 'running' | 'completed' | 'stopped' | 'failed'
@@ -312,11 +312,10 @@ function hasDetail(accountId: string): boolean {
   return Boolean(latestByAccount.value.get(accountId) || rowStates.value[accountId]?.runId || rowStates.value[accountId]?.error)
 }
 
-type SortKey = 'account' | 'plan' | 'group' | 'status' | 'result' | 'time'
+type SortKey = 'account' | 'plan' | 'status' | 'result' | 'time'
 const sortableColumns: { key: SortKey, label: string }[] = [
   { key: 'account', label: '账号' },
   { key: 'plan', label: '套餐' },
-  { key: 'group', label: '分组' },
   { key: 'status', label: '测试状态' },
   { key: 'result', label: '测试结果' },
   { key: 'time', label: '上一次测试时间' },
@@ -325,7 +324,6 @@ const sortKey = shallowRef<SortKey | null>(null)
 const sortDirection = shallowRef<'asc' | 'desc'>('asc')
 const accountFilter = shallowRef('')
 const planFilter = shallowRef('all')
-const groupFilter = shallowRef('all')
 const resultFilter = shallowRef<'all' | ResultLabel>('all')
 
 function uniqueSorted(values: string[]): string[] {
@@ -345,16 +343,6 @@ const planFilterOptions = computed(() => [
     value: value === '—' ? 'missing' : `value:${value}`,
   })),
 ])
-const groupFilterOptions = computed(() => {
-  const ids = uniqueSorted(accounts.value.flatMap(accountGroups))
-  const options = [
-    { label: '全部', value: 'all' },
-    ...ids.map(value => ({ label: value, value: `value:${value}` })),
-  ]
-  if (accounts.value.some(account => accountGroups(account).length === 0))
-    options.push({ label: '—', value: 'missing' })
-  return options
-})
 const resultFilterOptions: { label: string, value: 'all' | ResultLabel }[] = [
   { label: '全部', value: 'all' },
   { label: '未降智', value: '未降智' },
@@ -364,14 +352,12 @@ const resultFilterOptions: { label: string, value: 'all' | ResultLabel }[] = [
 const hasFilters = computed(() =>
   Boolean(accountFilter.value.trim())
   || planFilter.value !== 'all'
-  || groupFilter.value !== 'all'
   || resultFilter.value !== 'all',
 )
 
 function resetFilters() {
   accountFilter.value = ''
   planFilter.value = 'all'
-  groupFilter.value = 'all'
   resultFilter.value = 'all'
 }
 
@@ -403,8 +389,6 @@ function compareAccounts(a: AccountSummary, b: AccountSummary, key: SortKey): nu
         || collator.compare(a.accountId, b.accountId)
     case 'plan':
       return compareText(planLabel(a), planLabel(b), direction)
-    case 'group':
-      return compareText(groupLabel(a), groupLabel(b), direction)
     case 'status': {
       const diff = statusRank(a.accountId) - statusRank(b.accountId)
       if (diff)
@@ -448,16 +432,6 @@ const filteredAccounts = computed(() => {
       if (expected !== planFilter.value)
         return false
     }
-    if (groupFilter.value !== 'all') {
-      const groups = accountGroups(account)
-      if (groupFilter.value === 'missing') {
-        if (groups.length)
-          return false
-      }
-      else if (!groups.some(group => `value:${group}` === groupFilter.value)) {
-        return false
-      }
-    }
     if (resultFilter.value !== 'all' && resultText(account.accountId) !== resultFilter.value)
       return false
     return true
@@ -493,7 +467,7 @@ function ariaSort(key: SortKey): 'none' | 'ascending' | 'descending' {
   return sortDirection.value === 'asc' ? 'ascending' : 'descending'
 }
 
-watch([accountFilter, planFilter, groupFilter, resultFilter], () => {
+watch([accountFilter, planFilter, resultFilter], () => {
   currentPage.value = 1
 })
 
@@ -1057,10 +1031,6 @@ onBeforeUnmount(() => {
           <ZSelect v-model="planFilter" size="small" :options="planFilterOptions" aria-label="筛选套餐" />
         </div>
         <div class="filter-field">
-          <span>分组</span>
-          <ZSelect v-model="groupFilter" size="small" :options="groupFilterOptions" aria-label="筛选分组" />
-        </div>
-        <div class="filter-field">
           <span>测试结果</span>
           <ZSelect v-model="resultFilter" size="small" :options="resultFilterOptions" aria-label="筛选测试结果" />
         </div>
@@ -1119,7 +1089,6 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td>{{ planLabel(account) }}</td>
-              <td class="group-cell">{{ groupLabel(account) }}</td>
               <td>
                 <ZTag size="small" :type="statusType(account.accountId)">
                   {{ statusText(account.accountId) }}

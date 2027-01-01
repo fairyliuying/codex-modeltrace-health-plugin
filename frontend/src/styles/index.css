@@ -501,10 +501,6 @@ h2 {
   font-size: 0.75rem;
 }
 
-.group-cell {
-  overflow-wrap: anywhere;
-}
-
 .result-cell > * {
   align-self: flex-start;
 }
