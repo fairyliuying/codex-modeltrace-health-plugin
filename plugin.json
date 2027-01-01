@@ -90,7 +90,66 @@
                 "type": "object"
             },
             "schemaVersion": 1
+        },
+        {
+            "maximumBytes": 65536,
+            "maximumRecords": 1,
+            "maximumValueBytes": 65536,
+            "migratesFrom": [],
+            "namespace": "settings",
+            "schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "clientKeyId": {
+                        "type": "string",
+                        "maxLength": 256
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10
+                    },
+                    "modelId": {
+                        "type": "string",
+                        "maxLength": 256
+                    },
+                    "operatingPoint": {
+                        "type": "string",
+                        "enum": [
+                            "default",
+                            "relaxed",
+                            "strict"
+                        ]
+                    },
+                    "reasoningEffort": {
+                        "type": "string",
+                        "enum": [
+                            "none",
+                            "minimal",
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh"
+                        ]
+                    },
+                    "rounds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5
+                    }
+                },
+                "required": [
+                    "clientKeyId",
+                    "modelId",
+                    "reasoningEffort",
+                    "rounds",
+                    "concurrency",
+                    "operatingPoint"
+                ],
+                "type": "object"
+            },
+            "schemaVersion": 1
         }
     ],
-    "version": "0.1.6"
+    "version": "0.1.7"
 }

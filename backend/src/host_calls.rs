@@ -66,6 +66,47 @@ pub(crate) async fn list_accounts(host: &HostClient) -> Result<Vec<AuthRuntimeAc
     }
 }
 
+/// 读取账号所属分组 ID。宿主只返回分组 ID，不返回分组显示名称。
+pub(crate) async fn list_account_groups(
+    host: &HostClient,
+) -> Result<std::collections::HashMap<String, Vec<String>>, PluginFault> {
+    use gateway_plugin_sdk::call::data::{AccountFactsPage, AccountFactsQuery, ACCOUNTS_LIST};
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut groups = std::collections::HashMap::new();
+    loop {
+        let page: AccountFactsPage = payload_call(
+            host,
+            ACCOUNTS_LIST,
+            &AccountFactsQuery {
+                provider_id: Some("openai".to_owned()),
+                cursor,
+                limit: 100,
+            },
+        )
+        .await?;
+        for account in page.accounts {
+            let mut ids = Vec::new();
+            for id in account.group_ids {
+                if !id.trim().is_empty() && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            groups.insert(account.account_id, ids);
+        }
+        cursor = page.next_cursor;
+        let Some(next) = &cursor else {
+            return Ok(groups);
+        };
+        if !seen.insert(next.clone()) || seen.len() > MAX_LIST_PAGES {
+            return Err(PluginFault::new(
+                ErrorCode::Fault,
+                "host.data.accounts.list 分页游标重复或超过上限",
+            ));
+        }
+    }
+}
+
 /// 分页读取宿主 Key 列表（使用 SDK 内置 `HostClient::list_keys`）。
 pub(crate) async fn list_keys(host: &HostClient) -> Result<Vec<ClientKey>, PluginFault> {
     let mut cursor = None;

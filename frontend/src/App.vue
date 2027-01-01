@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import type { BankUpdateCheck, OperatingPoint, RunRecord, Snapshot } from './api'
-import { ZButton, ZConfigProvider, ZEmpty, ZPagination, ZSelect, ZTag } from '@codex-proxy/ui'
+import type { AccountSummary, BankUpdateCheck, OperatingPoint, PluginSettings, RunRecord, Snapshot } from './api'
+import { ZButton, ZConfigProvider, ZEmpty, ZInput, ZPagination, ZSelect, ZTabPane, ZTabs, ZTag } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
 import { computed, onBeforeUnmount, onMounted, shallowRef, watch, watchEffect } from 'vue'
 import {
@@ -9,12 +9,15 @@ import {
   fetchRuns,
   fetchSnapshot,
   rollbackBank,
+  saveSettings,
   startRun,
   stepRun,
   stopRun,
   updateBank,
 } from './api'
 import RunReport from './components/RunReport.vue'
+import { accountGroups, collator, groupLabel, modelMatches, planLabel } from './table'
+import type { ResultLabel } from './table'
 
 type RowPhase = 'idle' | 'queued' | 'running' | 'completed' | 'stopped' | 'failed'
 
@@ -56,7 +59,7 @@ const rollingBackBank = shallowRef(false)
 const updateCheck = shallowRef<BankUpdateCheck | null>(null)
 const bankNotice = shallowRef('')
 const updateError = shallowRef('')
-const bankOpen = shallowRef(false)
+const activeTab = shallowRef<string | number>('test')
 
 const roundOptions = [1, 2, 3, 4, 5].map(value => ({ label: String(value), value }))
 const concurrencyOptions = Array.from({ length: 10 }, (_, i) => ({ label: String(i + 1), value: i + 1 }))
@@ -79,12 +82,6 @@ const enabledAccounts = computed(() => accounts.value.filter(account => account.
 const pageSize = shallowRef(20)
 const currentPage = shallowRef(1)
 const selectAllBox = shallowRef<HTMLInputElement | null>(null)
-const pageCount = computed(() => Math.max(1, Math.ceil(accounts.value.length / pageSize.value)))
-const pageAccounts = computed(() => {
-  const start = (currentPage.value - 1) * pageSize.value
-  return accounts.value.slice(start, start + pageSize.value)
-})
-const pageEnabledAccounts = computed(() => pageAccounts.value.filter(account => account.enabled))
 const keyOptions = computed(() =>
   (snapshot.value?.keys ?? []).map(key => ({
     label: key.name,
@@ -256,26 +253,19 @@ function statusType(accountId: string): 'primary' | 'warning' | 'success' | 'inf
   return 'default'
 }
 
-function resultText(accountId: string): string {
+function resultText(accountId: string): ResultLabel {
   const state = rowStates.value[accountId]
-  if (state?.phase === 'failed')
-    return state.error || '测试失败'
+  if (state && (state.phase === 'failed' || state.phase === 'stopped' || state.phase === 'running' || state.phase === 'queued'))
+    return '—'
   const run = state?.runId
     ? runs.value.find(item => item.id === state.runId) ?? latestByAccount.value.get(accountId)
     : latestByAccount.value.get(accountId)
-  if (!run)
+  if (!run || run.status !== 'completed')
     return '—'
-  if (run.status === 'running' || run.status === 'ready' || state?.phase === 'running' || state?.phase === 'queued')
-    return '—'
-  if (run.lastError && run.status !== 'completed')
-    return run.lastError
   const analysis = run.analysis
-  if (!analysis)
-    return run.status === 'stopped' ? '已停止' : '证据不足'
-  const pct = `${(analysis.probability * 100).toFixed(1)}%`
-  if (analysis.decision === 'accept')
-    return `${analysis.acceptedModelName || analysis.predictionName} (${pct})`
-  return `未确认 · Top1 ${analysis.predictionName}`
+  if (!analysis || analysis.decision !== 'accept' || (!analysis.acceptedModel && !analysis.acceptedModelName))
+    return '—'
+  return modelMatches(run, analysis, bank.value?.models ?? []) ? '未降智' : '降智'
 }
 
 function lastTestMs(accountId: string): number | null {
@@ -319,8 +309,283 @@ function canTestAccount(account: { accountId: string, enabled: boolean }): boole
 }
 
 function hasDetail(accountId: string): boolean {
-  return Boolean(latestByAccount.value.get(accountId) || rowStates.value[accountId]?.runId)
+  return Boolean(latestByAccount.value.get(accountId) || rowStates.value[accountId]?.runId || rowStates.value[accountId]?.error)
 }
+
+type SortKey = 'account' | 'plan' | 'group' | 'status' | 'result' | 'time'
+const sortableColumns: { key: SortKey, label: string }[] = [
+  { key: 'account', label: '账号' },
+  { key: 'plan', label: '套餐' },
+  { key: 'group', label: '分组' },
+  { key: 'status', label: '测试状态' },
+  { key: 'result', label: '测试结果' },
+  { key: 'time', label: '上一次测试时间' },
+]
+const sortKey = shallowRef<SortKey | null>(null)
+const sortDirection = shallowRef<'asc' | 'desc'>('asc')
+const accountFilter = shallowRef('')
+const planFilter = shallowRef('all')
+const groupFilter = shallowRef('all')
+const resultFilter = shallowRef<'all' | ResultLabel>('all')
+
+function uniqueSorted(values: string[]): string[] {
+  return [...new Set(values)].sort((a, b) => {
+    if (a === '—' && b !== '—')
+      return 1
+    if (b === '—' && a !== '—')
+      return -1
+    return collator.compare(a, b)
+  })
+}
+
+const planFilterOptions = computed(() => [
+  { label: '全部', value: 'all' },
+  ...uniqueSorted(accounts.value.map(planLabel)).map(value => ({
+    label: value,
+    value: value === '—' ? 'missing' : `value:${value}`,
+  })),
+])
+const groupFilterOptions = computed(() => {
+  const ids = uniqueSorted(accounts.value.flatMap(accountGroups))
+  const options = [
+    { label: '全部', value: 'all' },
+    ...ids.map(value => ({ label: value, value: `value:${value}` })),
+  ]
+  if (accounts.value.some(account => accountGroups(account).length === 0))
+    options.push({ label: '—', value: 'missing' })
+  return options
+})
+const resultFilterOptions: { label: string, value: 'all' | ResultLabel }[] = [
+  { label: '全部', value: 'all' },
+  { label: '未降智', value: '未降智' },
+  { label: '降智', value: '降智' },
+  { label: '—', value: '—' },
+]
+const hasFilters = computed(() =>
+  Boolean(accountFilter.value.trim())
+  || planFilter.value !== 'all'
+  || groupFilter.value !== 'all'
+  || resultFilter.value !== 'all',
+)
+
+function resetFilters() {
+  accountFilter.value = ''
+  planFilter.value = 'all'
+  groupFilter.value = 'all'
+  resultFilter.value = 'all'
+}
+
+const statusOrder = ['未测试', '排队中', '测试中', '已完成', '未完成', '已停止', '失败']
+const resultOrder: Record<ResultLabel, number> = { 未降智: 0, 降智: 1, '—': 2 }
+
+function statusRank(accountId: string): number {
+  const text = statusText(accountId)
+  if (text.startsWith('测试中'))
+    return statusOrder.indexOf('测试中')
+  return statusOrder.indexOf(text)
+}
+
+function compareText(a: string, b: string, direction: number): number {
+  if (a === b)
+    return 0
+  if (a === '—')
+    return 1
+  if (b === '—')
+    return -1
+  return direction * collator.compare(a, b)
+}
+
+function compareAccounts(a: AccountSummary, b: AccountSummary, key: SortKey): number {
+  const direction = sortDirection.value === 'asc' ? 1 : -1
+  switch (key) {
+    case 'account':
+      return direction * collator.compare(accountLabel(a), accountLabel(b))
+        || collator.compare(a.accountId, b.accountId)
+    case 'plan':
+      return compareText(planLabel(a), planLabel(b), direction)
+    case 'group':
+      return compareText(groupLabel(a), groupLabel(b), direction)
+    case 'status': {
+      const diff = statusRank(a.accountId) - statusRank(b.accountId)
+      if (diff)
+        return direction * diff
+      return direction * collator.compare(statusText(a.accountId), statusText(b.accountId))
+    }
+    case 'result': {
+      const ra = resultText(a.accountId)
+      const rb = resultText(b.accountId)
+      if (ra === rb)
+        return 0
+      if (ra === '—')
+        return 1
+      if (rb === '—')
+        return -1
+      return direction * (resultOrder[ra] - resultOrder[rb])
+    }
+    case 'time': {
+      const ta = lastTestMs(a.accountId)
+      const tb = lastTestMs(b.accountId)
+      if (ta === tb)
+        return 0
+      if (ta == null)
+        return 1
+      if (tb == null)
+        return -1
+      return direction * (ta - tb)
+    }
+  }
+}
+
+const filteredAccounts = computed(() => {
+  const keyword = accountFilter.value.trim().toLowerCase()
+  const list = accounts.value.filter((account) => {
+    if (keyword && ![account.name, account.email ?? '', account.accountId]
+      .some(value => value.toLowerCase().includes(keyword)))
+      return false
+    if (planFilter.value !== 'all') {
+      const plan = planLabel(account)
+      const expected = plan === '—' ? 'missing' : `value:${plan}`
+      if (expected !== planFilter.value)
+        return false
+    }
+    if (groupFilter.value !== 'all') {
+      const groups = accountGroups(account)
+      if (groupFilter.value === 'missing') {
+        if (groups.length)
+          return false
+      }
+      else if (!groups.some(group => `value:${group}` === groupFilter.value)) {
+        return false
+      }
+    }
+    if (resultFilter.value !== 'all' && resultText(account.accountId) !== resultFilter.value)
+      return false
+    return true
+  })
+  const key = sortKey.value
+  if (key)
+    list.sort((a, b) => compareAccounts(a, b, key))
+  return list
+})
+
+const pageCount = computed(() => Math.max(1, Math.ceil(filteredAccounts.value.length / pageSize.value)))
+const pageAccounts = computed(() => {
+  const page = Math.min(currentPage.value, pageCount.value)
+  const start = (page - 1) * pageSize.value
+  return filteredAccounts.value.slice(start, start + pageSize.value)
+})
+const pageEnabledAccounts = computed(() => pageAccounts.value.filter(account => account.enabled))
+
+function toggleSort(key: SortKey) {
+  if (sortKey.value === key) {
+    sortDirection.value = sortDirection.value === 'asc' ? 'desc' : 'asc'
+  }
+  else {
+    sortKey.value = key
+    sortDirection.value = 'asc'
+  }
+  currentPage.value = 1
+}
+
+function ariaSort(key: SortKey): 'none' | 'ascending' | 'descending' {
+  if (sortKey.value !== key)
+    return 'none'
+  return sortDirection.value === 'asc' ? 'ascending' : 'descending'
+}
+
+watch([accountFilter, planFilter, groupFilter, resultFilter], () => {
+  currentPage.value = 1
+})
+
+watch(pageCount, (count) => {
+  if (currentPage.value > count)
+    currentPage.value = count
+})
+
+let settingsInitialized = false
+let settingsWritable = false
+let suppressingSettingsSave = false
+let restoringInitialModel = false
+let preferredModel: { keyId: string, modelId: string } | null = null
+let settingsDirty = false
+let saveLoop: Promise<void> | null = null
+const settingsSaveError = shallowRef('')
+const settingsLoadError = shallowRef('')
+const settingsSaveStatus = shallowRef('')
+
+function currentSettings(): PluginSettings {
+  return {
+    clientKeyId: clientKeyId.value,
+    modelId: modelId.value,
+    reasoningEffort: reasoningEffort.value,
+    rounds: rounds.value,
+    concurrency: concurrency.value,
+    operatingPoint: operatingPoint.value,
+  }
+}
+
+function scheduleSettingsSave() {
+  if (!settingsInitialized || !settingsWritable)
+    return
+  settingsDirty = true
+  startSettingsSave()
+}
+
+function startSettingsSave() {
+  if (saveLoop)
+    return
+  saveLoop = Promise.resolve().then(async () => {
+    try {
+      while (settingsDirty) {
+        if (modelsLoading.value || restoringInitialModel)
+          break
+        settingsDirty = false
+        settingsSaveStatus.value = '正在保存…'
+        try {
+          await saveSettings(currentSettings())
+          settingsSaveError.value = ''
+          settingsSaveStatus.value = '已自动保存'
+        }
+        catch (cause) {
+          settingsSaveError.value = cause instanceof Error ? cause.message : '保存设置失败'
+          settingsSaveStatus.value = ''
+          if (!settingsDirty)
+            break
+        }
+      }
+    }
+    finally {
+      saveLoop = null
+    }
+  })
+}
+
+watch(
+  [clientKeyId, modelId, reasoningEffort, rounds, concurrency, operatingPoint],
+  (next, previous) => {
+    if (!settingsInitialized || suppressingSettingsSave)
+      return
+    if (next[0] !== previous[0]) {
+      modelsLoading.value = Boolean(next[0])
+      // 用户在初始模型加载期间切换 Key，以用户的新选择为准。
+      if (restoringInitialModel) {
+        restoringInitialModel = false
+        preferredModel = null
+      }
+    }
+    if (!settingsWritable)
+      return
+    if (restoringInitialModel) {
+      // 初始恢复模型期间，只记录用户对其他设置的修改。
+      const otherChanged = next.slice(2).some((value, index) => value !== previous[index + 2])
+      if (otherChanged)
+        settingsDirty = true
+      return
+    }
+    scheduleSettingsSave()
+  },
+  { flush: 'sync' },
+)
 
 async function loadSnapshot() {
   loading.value = true
@@ -332,8 +597,57 @@ async function loadSnapshot() {
       runs.value = data.runs ?? []
     const enabled = new Set(data.accounts.filter(account => account.enabled).map(account => account.accountId))
     selectedIds.value = selectedIds.value.filter(id => enabled.has(id))
-    if (!clientKeyId.value || !data.keys.some(key => key.id === clientKeyId.value && key.enabled))
+
+    if (!settingsInitialized || (!settingsWritable && !data.settingsError)) {
+      suppressingSettingsSave = true
+      try {
+        settingsLoadError.value = data.settingsError ?? ''
+        const saved = data.settingsError ? null : data.settings ?? null
+        if (saved) {
+          if (roundOptions.some(option => option.value === saved.rounds))
+            rounds.value = saved.rounds
+          if (concurrencyOptions.some(option => option.value === saved.concurrency))
+            concurrency.value = saved.concurrency
+          if (reasoningEffortOptions.some(option => option.value === saved.reasoningEffort))
+            reasoningEffort.value = saved.reasoningEffort
+          if (operatingPointOptions.some(option => option.value === saved.operatingPoint))
+            operatingPoint.value = saved.operatingPoint
+        }
+        const restoredKey = saved
+          ? data.keys.find(key => key.id === saved.clientKeyId && key.enabled)
+          : undefined
+        const chosenKey = restoredKey?.id ?? data.keys.find(key => key.enabled)?.id ?? ''
+        const previousKey = clientKeyId.value
+        if (saved?.modelId && chosenKey) {
+          if (previousKey === chosenKey) {
+            // 同一 Key 不会再次触发模型加载；直接从已加载列表恢复。
+            modelId.value = models.value.includes(saved.modelId) ? saved.modelId : (models.value[0] ?? '')
+            if (modelsLoading.value)
+              preferredModel = { keyId: chosenKey, modelId: saved.modelId }
+          }
+          else {
+            preferredModel = { keyId: chosenKey, modelId: saved.modelId }
+          }
+        }
+        if (previousKey !== chosenKey) {
+          restoringInitialModel = Boolean(chosenKey)
+          if (chosenKey)
+            modelsLoading.value = true
+          clientKeyId.value = chosenKey
+        }
+        else if (!chosenKey) {
+          clientKeyId.value = ''
+        }
+        settingsInitialized = true
+        settingsWritable = !data.settingsError
+      }
+      finally {
+        suppressingSettingsSave = false
+      }
+    }
+    else if (!clientKeyId.value || !data.keys.some(key => key.id === clientKeyId.value && key.enabled)) {
       clientKeyId.value = data.keys.find(key => key.enabled)?.id ?? ''
+    }
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : '读取插件数据失败'
@@ -356,14 +670,22 @@ watch(clientKeyId, async (keyId) => {
   const seq = ++modelSequence
   models.value = []
   modelId.value = ''
-  if (!keyId)
+  if (!keyId) {
+    preferredModel = null
+    modelsLoading.value = false
+    restoringInitialModel = false
+    if (settingsDirty)
+      startSettingsSave()
     return
+  }
   modelsLoading.value = true
   try {
     const list = await fetchModels(keyId)
     if (seq === modelSequence) {
       models.value = list
-      modelId.value = list[0] ?? ''
+      const preferred = preferredModel?.keyId === keyId ? preferredModel.modelId : ''
+      preferredModel = null
+      modelId.value = preferred && list.includes(preferred) ? preferred : (list[0] ?? '')
     }
   }
   catch (cause) {
@@ -371,8 +693,12 @@ watch(clientKeyId, async (keyId) => {
       error.value = cause instanceof Error ? cause.message : '读取模型列表失败'
   }
   finally {
-    if (seq === modelSequence)
+    if (seq === modelSequence) {
       modelsLoading.value = false
+      restoringInitialModel = false
+      if (settingsDirty)
+        startSettingsSave()
+    }
   }
 })
 
@@ -603,6 +929,37 @@ onBeforeUnmount(() => {
 <template>
   <ZConfigProvider :locale="zhHans">
     <main class="flex min-w-0 flex-col gap-3 font-sans text-z-text">
+      <ZTabs v-model="activeTab" aria-label="账号模型体检">
+        <ZTabPane name="test" label="测试" />
+        <ZTabPane name="settings" label="设置" />
+      </ZTabs>
+
+      <div v-if="error" class="error-panel" role="alert">
+        <strong>操作未完成</strong>
+        <p>{{ error }}</p>
+      </div>
+
+      <div v-if="settingsLoadError" class="error-panel" role="alert">
+        <strong>无法恢复已保存的设置，自动保存已暂停</strong>
+        <p>{{ settingsLoadError }}</p>
+        <div>
+          <ZButton size="small" :loading="loading" @click="loadSnapshot">
+            重新加载
+          </ZButton>
+        </div>
+      </div>
+
+      <div v-if="settingsSaveError" class="error-panel" role="alert">
+        <strong>设置保存失败</strong>
+        <p>{{ settingsSaveError }}</p>
+        <div>
+          <ZButton size="small" @click="scheduleSettingsSave">
+            重试保存
+          </ZButton>
+        </div>
+      </div>
+
+      <div v-show="activeTab === 'settings'" class="tab-content">
       <section class="settings-bar">
         <label class="setting">
           <span>计量 Key</span>
@@ -628,20 +985,18 @@ onBeforeUnmount(() => {
           <span>归因档位</span>
           <ZSelect v-model="operatingPoint" :options="operatingPointOptions" :disabled="batchRunning" />
         </label>
-        <div class="setting bank-setting">
-          <span>指纹库</span>
-          <button type="button" class="bank-toggle" @click="bankOpen = !bankOpen">
-            {{ bank ? shortCommit(bank.sourceCommit) : '—' }}
-            · {{ bank?.modelCount ?? 0 }} 模型
-          </button>
-        </div>
       </section>
+      <p v-if="settingsSaveStatus" class="m-0 text-z-xs muted" role="status">{{ settingsSaveStatus }}</p>
 
-      <div v-if="bankOpen" class="bank-popover">
-        <p class="m-0 text-z-xs muted">
-          {{ bank?.activeSource === 'override' ? '热更新' : '内置' }}
-          · {{ bank ? shortCommit(bank.sourceCommit) : '—' }}
-        </p>
+      <section class="bank-panel">
+        <div class="bank-panel-head">
+          <strong>指纹库</strong>
+          <span class="muted text-z-xs">
+            {{ bank?.activeSource === 'override' ? '热更新' : '内置' }}
+            · {{ bank ? shortCommit(bank.sourceCommit) : '—' }}
+            · {{ bank?.modelCount ?? 0 }} 模型
+          </span>
+        </div>
         <div class="flex flex-wrap gap-2">
           <ZButton size="small" :loading="checkingUpdate" :disabled="updatingBank || rollingBackBank" @click="onCheckUpdate">
             检查更新
@@ -670,13 +1025,10 @@ onBeforeUnmount(() => {
         <p v-else-if="updateCheck?.updateAvailable" class="m-0 text-z-xs muted">
           可更新到 {{ shortCommit(updateCheck.latestCommit) }}
         </p>
+      </section>
       </div>
 
-      <div v-if="error" class="error-panel" role="alert">
-        <strong>操作未完成</strong>
-        <p>{{ error }}</p>
-      </div>
-
+      <div v-show="activeTab === 'test'" class="tab-content">
       <section class="toolbar">
         <span v-if="progressText" class="muted text-z-sm">进度 {{ progressText }}</span>
         <div class="toolbar-actions">
@@ -695,6 +1047,28 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
+      <section class="filter-bar" aria-label="账号筛选">
+        <label class="filter-field filter-account">
+          <span>账号</span>
+          <ZInput v-model="accountFilter" size="small" clearable placeholder="名称、邮箱或账号 ID" />
+        </label>
+        <div class="filter-field">
+          <span>套餐</span>
+          <ZSelect v-model="planFilter" size="small" :options="planFilterOptions" aria-label="筛选套餐" />
+        </div>
+        <div class="filter-field">
+          <span>分组</span>
+          <ZSelect v-model="groupFilter" size="small" :options="groupFilterOptions" aria-label="筛选分组" />
+        </div>
+        <div class="filter-field">
+          <span>测试结果</span>
+          <ZSelect v-model="resultFilter" size="small" :options="resultFilterOptions" aria-label="筛选测试结果" />
+        </div>
+        <ZButton v-if="hasFilters" size="small" @click="resetFilters">
+          重置筛选
+        </ZButton>
+      </section>
+
       <div class="overflow-x-auto table-wrap">
         <table class="data-table">
           <thead>
@@ -709,10 +1083,20 @@ onBeforeUnmount(() => {
                   @change="toggleAll(($event.target as HTMLInputElement).checked)"
                 >
               </th>
-              <th>账号</th>
-              <th>测试状态</th>
-              <th>测试结果</th>
-              <th>上一次测试时间</th>
+              <th v-for="column in sortableColumns" :key="column.key" :aria-sort="ariaSort(column.key)">
+                <button
+                  type="button"
+                  class="sort-button"
+                  :class="{ active: sortKey === column.key }"
+                  :title="sortKey === column.key && sortDirection === 'asc' ? '点击降序排列' : '点击升序排列'"
+                  @click="toggleSort(column.key)"
+                >
+                  {{ column.label }}
+                  <span v-if="sortKey === column.key" class="sort-indicator" aria-hidden="true">
+                    {{ sortDirection === 'asc' ? '↑' : '↓' }}
+                  </span>
+                </button>
+              </th>
               <th class="actions-col">操作</th>
             </tr>
           </thead>
@@ -732,9 +1116,10 @@ onBeforeUnmount(() => {
                   <strong>{{ accountLabel(account) }}</strong>
                   <span class="muted text-z-xs">{{ account.accountId }}</span>
                   <ZTag v-if="!account.enabled" size="small" type="warning">已停用</ZTag>
-                  <ZTag v-else-if="account.planType" size="small">{{ account.planType }}</ZTag>
                 </div>
               </td>
+              <td>{{ planLabel(account) }}</td>
+              <td class="group-cell">{{ groupLabel(account) }}</td>
               <td>
                 <ZTag size="small" :type="statusType(account.accountId)">
                   {{ statusText(account.accountId) }}
@@ -742,7 +1127,14 @@ onBeforeUnmount(() => {
               </td>
               <td>
                 <div class="result-cell">
-                  <span>{{ resultText(account.accountId) }}</span>
+                  <ZTag
+                    v-if="resultText(account.accountId) !== '—'"
+                    size="small"
+                    :type="resultText(account.accountId) === '未降智' ? 'success' : 'danger'"
+                  >
+                    {{ resultText(account.accountId) }}
+                  </ZTag>
+                  <span v-else>—</span>
                 </div>
               </td>
               <td class="time-col" :title="lastTestExact(account.accountId)">
@@ -767,14 +1159,18 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
         <ZEmpty v-if="!loading && accounts.length === 0" description="没有可显示的账号" />
+        <ZEmpty v-else-if="!loading && filteredAccounts.length === 0" description="没有符合筛选条件的账号" />
       </div>
 
       <div class="pagination-bar">
-        <span class="muted text-z-sm">共 {{ accounts.length }} 个账号</span>
+        <span class="muted text-z-sm">
+          <template v-if="hasFilters">筛选出 {{ filteredAccounts.length }} / {{ accounts.length }} 个账号</template>
+          <template v-else>共 {{ accounts.length }} 个账号</template>
+        </span>
         <span class="muted text-z-sm">已选 {{ selectedCount }} 个</span>
         <span class="muted text-z-sm">第 {{ currentPage }} / {{ pageCount }} 页</span>
         <ZPagination
-          :total="accounts.length"
+          :total="filteredAccounts.length"
           :current-page="currentPage"
           :page-size="pageSize"
           :page-sizes="[20, 50, 100]"
@@ -784,12 +1180,17 @@ onBeforeUnmount(() => {
         />
       </div>
 
+      </div>
+
       <div v-if="detailAccountId" class="detail-overlay" @click.self="detailAccountId = null">
         <div class="detail-dialog" role="dialog" aria-modal="true" aria-label="测试详情">
           <div class="detail-head">
             <strong>测试详情</strong>
             <ZButton size="small" @click="detailAccountId = null">关闭</ZButton>
           </div>
+          <p v-if="rowStates[detailAccountId]?.error" class="sample-error" role="status">
+            测试失败：{{ rowStates[detailAccountId]?.error }}
+          </p>
           <RunReport
             v-if="detailRun"
             :run="detailRun"
@@ -797,7 +1198,7 @@ onBeforeUnmount(() => {
             :control-busy="true"
             @refresh="refreshRuns"
           />
-          <ZEmpty v-else description="还没有详细报告" />
+          <ZEmpty v-else-if="!rowStates[detailAccountId]?.error" description="还没有详细报告" />
         </div>
       </div>
     </main>

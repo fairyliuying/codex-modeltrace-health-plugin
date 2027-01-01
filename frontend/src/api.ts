@@ -3,6 +3,7 @@ export interface AccountSummary {
   name: string
   email: string | null
   planType: string | null
+  groupIds?: string[]
   enabled: boolean
 }
 
@@ -177,12 +178,24 @@ export interface RunRecord {
   finishedAtMs?: number | null
 }
 
+export interface PluginSettings {
+  clientKeyId: string
+  modelId: string
+  reasoningEffort: string
+  rounds: number
+  concurrency: number
+  operatingPoint: OperatingPoint
+}
+
 export interface Snapshot {
   accounts: AccountSummary[]
   keys: KeySummary[]
   bank: BankInfo
   lastUpdateCheck: BankCheckState | null
   runs: RunRecord[]
+  settings?: PluginSettings | null
+  settingsError?: string | null
+  groupsAvailable?: boolean
 }
 
 async function requestJson<T>(method: string, path: string, data?: unknown): Promise<T> {
@@ -270,4 +283,8 @@ export function stopRun(runId: string): Promise<RunRecord> {
 
 export function deleteRun(runId: string): Promise<{ deleted: boolean }> {
   return requestJson<{ deleted: boolean }>('POST', 'api/runs/delete', { runId })
+}
+
+export function saveSettings(settings: PluginSettings): Promise<PluginSettings> {
+  return requestJson<PluginSettings>('POST', 'api/settings', settings)
 }

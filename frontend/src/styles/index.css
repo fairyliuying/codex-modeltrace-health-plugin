@@ -436,3 +436,91 @@ h2 {
   justify-content: space-between;
   align-items: center;
 }
+
+.tab-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.85rem;
+}
+
+.filter-field {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--z-color-text-secondary);
+}
+
+.filter-field > span {
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.filter-field > :not(span) {
+  width: 9rem;
+}
+
+.filter-account > :not(span) {
+  width: 14rem;
+}
+
+.sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sort-button:hover,
+.sort-button.active {
+  color: var(--z-color-text);
+}
+
+.sort-button:focus-visible {
+  outline: 2px solid var(--z-color-primary, currentColor);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.sort-indicator {
+  font-size: 0.75rem;
+}
+
+.group-cell {
+  overflow-wrap: anywhere;
+}
+
+.result-cell > * {
+  align-self: flex-start;
+}
+
+.bank-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.85rem;
+  border: 1px solid var(--z-color-split);
+  border-radius: var(--z-border-radius);
+}
+
+.bank-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}

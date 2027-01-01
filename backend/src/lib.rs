@@ -11,6 +11,7 @@ mod host_calls;
 mod management;
 mod manifest;
 mod runner;
+mod settings;
 
 pub use app::plugin;
 pub use manifest::{manifest, PLUGIN_ID};
@@ -23,7 +24,7 @@ mod tests {
     fn manifest_and_plugin_build_cleanly() {
         let m = manifest().expect("plugin.json 清单应通过 SDK 校验");
         assert_eq!(m.name, "modeltrace-health");
-        assert_eq!(m.state.len(), 2);
+        assert_eq!(m.state.len(), 3);
         let _ = plugin().expect("插件处理器组装应成功");
     }
 }

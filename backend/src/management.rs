@@ -1,7 +1,7 @@
 //! 管理页面后端：快照、模型列表、检测执行（3 轮发题 / 暂停 / 续测 / 停止 / 历史），
 //! 以及指纹库检查更新、热更新（分片持久化 + v6_portable 兼容门禁）与回滚。
 
-use crate::{bank, host_calls, runner};
+use crate::{bank, host_calls, runner, settings};
 use gateway_plugin_sdk::{
     call::{
         host::StatePutRequest,
@@ -37,6 +37,7 @@ pub(crate) fn registration() -> ManagementRegistration {
         routes: vec![
             get("api/snapshot"),
             post("api/models"),
+            post("api/settings"),
             get("api/bank"),
             post("api/bank/check-update"),
             post("api/bank/update"),
@@ -80,6 +81,7 @@ async fn route(call: TypedCall<ManagementRequest>) -> ApiResult {
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/snapshot") => snapshot(call).await,
         ("POST", "api/models") => list_models(call).await,
+        ("POST", "api/settings") => save_settings(call).await,
         ("GET", "api/bank") => {
             require_empty_body(&call)?;
             let active = bank::active_bank(&call.host).await;
@@ -107,6 +109,9 @@ struct SnapshotResponse {
     bank: bank::BankInfo,
     last_update_check: Option<bank::BankCheckState>,
     runs: Vec<runner::RunRecord>,
+    settings: Option<settings::Settings>,
+    settings_error: Option<String>,
+    groups_available: bool,
 }
 
 #[derive(Serialize)]
@@ -116,6 +121,7 @@ struct AccountSummary {
     name: String,
     email: Option<String>,
     plan_type: Option<String>,
+    group_ids: Vec<String>,
     enabled: bool,
 }
 
@@ -131,6 +137,18 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
     require_empty_body(&call)?;
     let accounts = host_calls::list_accounts(&call.host).await?;
     let keys = host_calls::list_keys(&call.host).await?;
+    let groups = host_calls::list_account_groups(&call.host).await.ok();
+    let (saved_settings, settings_error) = match settings::load(&call.host).await {
+        Ok(saved) => (saved, None),
+        Err(err) => (
+            None,
+            Some(if err.message.is_empty() {
+                "读取已保存设置失败".to_owned()
+            } else {
+                format!("读取已保存设置失败：{}", err.message)
+            }),
+        ),
+    };
     let active = bank::active_bank(&call.host).await;
     let last_update_check = bank::read_last_check(&call.host).await;
     let runs = runner::list_runs(&call.host).await?;
@@ -138,6 +156,11 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
         accounts: accounts
             .into_iter()
             .map(|account| AccountSummary {
+                group_ids: groups
+                    .as_ref()
+                    .and_then(|map| map.get(&account.account_id))
+                    .cloned()
+                    .unwrap_or_default(),
                 account_id: account.account_id,
                 name: account.name,
                 email: account.email,
@@ -156,7 +179,17 @@ async fn snapshot(call: TypedCall<ManagementRequest>) -> ApiResult {
         bank: active.info.clone(),
         last_update_check,
         runs,
+        settings: saved_settings,
+        settings_error,
+        groups_available: groups.is_some(),
     })
+}
+
+async fn save_settings(call: TypedCall<ManagementRequest>) -> ApiResult {
+    let request: settings::Settings = decode_json(&call)?;
+    request.validate().map_err(ApiError::invalid)?;
+    settings::save(&call.host, &request).await?;
+    json_reply(&request)
 }
 
 #[derive(Deserialize)]
